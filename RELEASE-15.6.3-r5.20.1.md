@@ -1,0 +1,2 @@
+# 15.6.3-r5.20.1
+Standard speech model aliases use the configured native engines. Extraction rules can be edited and previewed in Administration. Explicit and natural-language aspect requests reach supported WaveSpeed schema fields when no client size is specified. The internal assistant and authorized MCP agents can stage small source changes with retained snapshots, startup checks and an account maintenance journal.

@@ -1,0 +1,25 @@
+[Unit]
+Description=4My Model Router 15.6.1 (port 8766)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/4my-model-router-v15.6
+Environment=PORT=8766
+Environment=TANK_BASE_PATH=/tank
+Environment=TANK_PUBLIC_BASE_PATH=/tank
+Environment=TANK_CONTROL_DB=/var/lib/4my-model-router-v15.6/tank.v15.control.sqlite3
+Environment=TANK_STRUCTURED_LOG_DB=/var/lib/4my-model-router-v15.6/image.v15.dashboard.sqlite3
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=TANK_EDIT_GENERATION_GUARD_SECONDS=0
+ExecStart=/etc/imgproxy/.venv/bin/python /opt/4my-model-router-v15.6/image.py
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=35
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

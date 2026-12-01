@@ -1,0 +1,31 @@
+[Unit]
+Description=4My Model Router v15.6.3 (experimental instance, port 8766)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/4my-model-router-15.6.3-r5.20-audio-state
+Environment=PORT=8766
+Environment=HOST=0.0.0.0
+Environment=TANK_CONTROL_DB=/var/lib/4my-model-router-v15.6.3/tank.v15.control.sqlite3
+Environment=TANK_ENCRYPTION_KEY_FILE=/var/lib/4my-model-router-v15.6.3/tank.v15.encryption.key
+Environment=TANK_STRUCTURED_LOG_DB=/var/lib/4my-model-router-v15.6.3/image.v15.dashboard.sqlite3
+Environment=TANK_PROXY_LOG=/var/lib/4my-model-router-v15.6.3/image.log
+Environment=TANK_IMAGE_URL_CACHE_DIR=/var/lib/4my-model-router-v15.6.3/url-media
+Environment=TANK_RAW_V1_CAPTURE_LOG=/var/lib/4my-model-router-v15.6.3/image.raw_v1_capture.jsonl
+Environment=TANK_ACTIVITY_POLL_SECONDS=2.5
+Environment=TANK_LOCAL_AUDIO_SHARED_RUNTIME=/etc/imgproxy/runtime/local-audio
+Environment=TANK_LOCAL_SERVICE_RUNTIME_ROOT=/etc/imgproxy/runtime/services
+Environment=TANK_LOCAL_SERVICE_LOG_ROOT=/var/lib/4my-model-router-v15.6.3/local-services-logs
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/4my-model-router-15.6.3-r5.20-audio-state/.venv/bin/python /opt/4my-model-router-15.6.3-r5.20-audio-state/image.py
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=35
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

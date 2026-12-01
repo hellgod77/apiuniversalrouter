@@ -1,0 +1,1 @@
+Per-client IP media guard. Configure output count and minutes under Abuse prevention. Exceeding the limit blocks provider submissions until the active provider deadline expires. HTTP 429 includes Retry-After. Saved media profiles can opt out.

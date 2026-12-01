@@ -1,0 +1,30 @@
+
+/* v15.32 / v16.11 delivery and unified logs */
+#mediaLightbox { width:min(96vw,1100px); max-height:94dvh; overflow:auto; padding:16px; background:var(--panel,#1b2222); color:inherit; border:1px solid #576565; }
+#mediaLightbox::backdrop { background:#000c; }
+#mediaLightbox img,#mediaLightbox video { display:block; max-width:100%; max-height:78dvh; margin:auto; object-fit:contain; }
+#mediaLightbox audio { width:100%; }
+.dialog-head { display:flex; gap:12px; align-items:center; justify-content:space-between; flex-wrap:wrap; }
+.trace-section { padding:12px 0; border-top:1px solid #5664; }
+.trace-section pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:none!important; overflow:visible!important; }
+.trace-error { border-left:3px solid #e87373; padding-left:12px; }
+#logList,#requestList { max-height:70dvh; overflow-y:auto; overscroll-behavior:contain; overflow-anchor:auto; }
+.logthumb { cursor:zoom-in; padding:0; background:none; }
+.logthumb img,.request-row img { width:84px; height:84px; object-fit:contain; cursor:zoom-in; }
+.request-row .media-row { display:flex; gap:8px; flex-wrap:wrap; }
+#detailDialog,#requestDialog { max-height:92dvh; overflow-y:auto; width:min(94vw,1100px); }
+#detailBody { max-height:none; overflow:visible; white-space:pre-wrap; overflow-wrap:anywhere; }
+#detailImages img { max-width:100%; max-height:320px; object-fit:contain; }
+.log-caption { display:block; font-size:.85rem; overflow-wrap:anywhere; }
+
+
+/* r5.11: logs use the page scroll; media and actions stay inside each card. */
+#logList{height:auto!important;min-height:0!important;max-height:none!important;overflow:visible!important;overscroll-behavior:initial!important;min-width:0;width:100%}
+#logList .listrow{box-sizing:border-box;width:100%;min-width:0;grid-template-columns:minmax(0,.8fr) minmax(0,.85fr) minmax(0,1.2fr) minmax(0,1fr);gap:10px 14px;align-items:start;overflow:visible}
+#logList .listrow>div{min-width:0;max-width:100%;overflow-wrap:anywhere}
+#logList .listrow>.actions{grid-column:1/-1;display:flex;justify-content:flex-start;align-items:center;gap:7px;flex-wrap:wrap;min-width:0}
+#logList .log-action-link{display:inline-flex;align-items:center;justify-content:center;min-height:31px;padding:4px 9px;border:1px solid var(--line-strong);border-radius:5px;font-size:.78rem;font-weight:700;text-decoration:none;white-space:normal;overflow-wrap:anywhere}
+#logList .log-media-item{min-width:0;max-width:100%}
+#logList .log-media-item img,#logList .log-media-item video,#logList .log-media-item audio{max-width:100%}
+@media(max-width:1050px){#logList .listrow{grid-template-columns:repeat(2,minmax(0,1fr))}#logList .listrow>div:nth-child(4),#logList .listrow>.actions{grid-column:1/-1}}
+@media(max-width:640px){#logList .listrow{grid-template-columns:minmax(0,1fr);gap:8px;padding:12px 4px}#logList .listrow>div:nth-child(4),#logList .listrow>.actions{grid-column:auto}#logList .listrow>.actions>*{max-width:100%}}

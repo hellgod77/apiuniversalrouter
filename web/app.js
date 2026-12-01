@@ -1,0 +1,2722 @@
+"use strict";
+
+const state = {
+  status: null,
+  user: null,
+  csrf: "",
+  providers: [],
+  accounts: [],
+  profiles: [],
+  modelRouters: [],
+  keys: [],
+  imageRetention: {retain_image_artifacts: false, retention_days: 30},
+  logPrivacy: true,
+  playgroundProfileId: "",
+  users: [],
+  services: [],
+  modules: [],
+  audit: [],
+  apiRequests: [],
+  auditEvents: [],
+  auditTab: "login",
+  auditOutcome: "",
+  auditDays: "7",
+  queryReference: [],
+  catalog: [],
+  queryBuilderRouteKey: "",
+  queryBuilderParams: {},
+  learnedRoutes: [],
+  scopeUserId: null,
+  activePage: "status",
+  keyAction: "reveal",
+  requestStream: null,
+  assistantMessages: [],
+  assistantConversationId: "",
+  agentSettings: null,
+};
+
+const $ = (selector, root = document) => root.querySelector(selector);
+const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+const esc = (value) => String(value ?? "").replace(/[&<>'"]/g, (character) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;"})[character]);
+const formatDate = (value) => value ? new Date(Number(value) * 1000).toLocaleString() : "Never";
+const pretty = (value) => JSON.stringify(value ?? {}, null, 2);
+const THEME_STORAGE_KEY = "tank-v15-theme";
+TankAudio.mount(document.querySelector("#localAudio"), {csrf: () => state.csrf, isAdmin: () => state.user?.role === "admin"});
+const KNOWN_IMAGE_KEYS = [
+  "images", "image", "image_input", "input_image", "input_images",
+  "image_url", "input_image_url", "input_image_urls", "image_b64", "image_base64",
+  "mask", "mask_image", "control_image", "reference_image", "reference_images",
+  "image_reference", "image_references", "reference", "source",
+];
+const CAPABILITY_PATHS = {
+  "images.generate": "/images/generations",
+  "images.edit": "/images/edits",
+  "audio.speech": "/audio/speech",
+  "audio.transcribe": "/audio/transcriptions",
+  "audio.translate": "/audio/translations",
+  "video.generate": "/videos/generations",
+  chat: "/chat/completions",
+  responses: "/responses",
+  completions: "/completions",
+  embeddings: "/embeddings",
+};
+const PLAYGROUND_DEFAULTS = {
+  "images.generate": {endpoint: "images/generations", attachment: "", payload: {prompt: "Describe the image", response_format: "b64_json"}},
+  "images.edit": {endpoint: "images/edits", attachment: "images", payload: {prompt: "Describe the edit", images: [], response_format: "b64_json"}},
+  "audio.speech": {endpoint: "audio/speech", attachment: "", payload: {input: "Text to speak", voice: "alloy", response_format: "mp3"}},
+  "audio.transcribe": {endpoint: "audio/transcriptions", attachment: "file", payload: {model: "whisper-1"}},
+  "audio.translate": {endpoint: "audio/translations", attachment: "file", payload: {model: "whisper-1"}},
+  "video.generate": {endpoint: "videos/generations", attachment: "", payload: {prompt: "Describe the video", seconds: 4}},
+  "video.edit": {endpoint: "videos/edits", attachment: "video", payload: {prompt: "Describe the edit"}},
+  chat: {endpoint: "chat/completions", attachment: "", payload: {messages: [{role: "user", content: "Hello"}]}},
+  responses: {endpoint: "responses", attachment: "", payload: {input: "Hello"}},
+  completions: {endpoint: "completions", attachment: "", payload: {prompt: "Hello", max_tokens: 64}},
+  embeddings: {endpoint: "embeddings", attachment: "", payload: {input: "Text to embed"}},
+};
+
+function playgroundTextKey(capability) {
+  return ["audio.speech", "embeddings", "responses"].includes(capability) ? "input" : "prompt";
+}
+
+function syncPlaygroundBasics(form) {
+  const defaults = PLAYGROUND_DEFAULTS[form.elements.capability.value] || PLAYGROUND_DEFAULTS["images.generate"];
+  let payload = defaults.payload;
+  try { payload = JSON.parse(form.elements.payload.value || "{}"); } catch (_) { /* Advanced JSON reports its own validation error on Run. */ }
+  const textKey = playgroundTextKey(form.elements.capability.value);
+  form.elements.playground_text.value = String(form.elements.capability.value === "chat"
+    ? payload.messages?.find(message => message.role === "user")?.content || "" : payload[textKey] || "");
+  form.elements.playground_size.value = String(payload.size || payload.resolution || "");
+  form.elements.playground_response_format.value = String(payload.response_format || "");
+  form.elements.playground_count.value = [1, 2, 3, 4].includes(Number(payload.n)) ? String(payload.n) : "";
+  $("#playgroundTextLabel").textContent = textKey === "input" ? (form.elements.capability.value === "audio.speech" ? "Text to speak" : "Text to embed") : "Prompt";
+}
+
+const EXIF_INPUTS = ["make","model","aperture","artist","copyright","description"];
+function exifFromForm(form) {
+  return Object.fromEntries(EXIF_INPUTS.map(key => [key,form.elements["exif_"+key]?.value.trim() || ""]).filter(([,value]) => value));
+}
+function applyPlaygroundBasics(form, payload) {
+  const exif = exifFromForm(form);
+  if (Object.keys(exif).length) payload.output_exif = {...payload.output_exif,...exif};
+  const textKey = playgroundTextKey(form.elements.capability.value);
+  const text = form.elements.playground_text.value.trim();
+  if (text && form.elements.capability.value === "chat") {
+    const context = Array.isArray(payload.messages) ? payload.messages.filter(message => message.role !== "user") : [];
+    payload.messages = [...context,{role:"user",content:text}];
+  } else if (text) payload[textKey] = text;
+  const size = form.elements.playground_size.value.trim();
+  if (size) payload.size = size;
+  else delete payload.size;
+  const responseFormat = form.elements.playground_response_format.value;
+  if (responseFormat) payload.response_format = responseFormat;
+  else delete payload.response_format;
+  const count = Number(form.elements.playground_count.value || 0);
+  if (count) payload.n = count;
+  else delete payload.n;
+  form.elements.payload.value = pretty(payload);
+  return payload;
+}
+
+function playgroundCompleted(response, result) {
+  if (!response.ok || response.status < 200 || response.status >= 300) return false;
+  if (result?.binary) return Number(result.bytes || 0) > 0;
+  const status = String(result?.status || result?.state || "").toLowerCase();
+  if (["queued", "pending", "starting", "processing", "running", "in_progress"].includes(status)) return false;
+  return Boolean(result?.data || result?.output || result?.outputs || result?.created || !status);
+}
+
+async function saveSuccessfulPlaygroundDraft(form, route) {
+  if (!Number(route.provider_account_id)) return false;
+  const publicId = `${route.provider_slug}:${route.provider_model}`;
+  const existing = state.profiles.find((item) => item.public_id === publicId && item.capability === route.capability);
+  const body = {
+    id: existing?.id,
+    provider_account_id: Number(route.provider_account_id), public_id: publicId,
+    display_name: `${route.provider_slug} · ${route.provider_model}`,
+    provider_model: route.provider_model, capability: route.capability,
+    endpoint_path: route.endpoint_path, image_key: route.image_key,
+    query_controls: route.query_controls, provider_params: route.provider_params, enabled: true,
+  };
+  await api("/api/v15/model-profiles", {method: "POST", body: scopedBody(body)});
+  await loadPrivateData(false);
+  const saved = state.profiles.find((item) => item.public_id === publicId && item.capability === route.capability);
+  if (saved) { state.playgroundProfileId = String(saved.id); renderPlayground(); }
+  return true;
+}
+
+function catalogKey(item, index = 0) {
+  return `${item.id || ""}|${item.capability || ""}|${item.provider || ""}|${index}`;
+}
+
+function catalogItem(key) {
+  return state.catalog.find((item) => item._catalogKey === key);
+}
+
+function discoveredImageKeys() {
+  return [...new Set([
+    ...KNOWN_IMAGE_KEYS,
+    ...state.catalog.map((item) => item.image_key).filter(Boolean),
+  ])].sort((left, right) => left.localeCompare(right));
+}
+
+function learnedCatalogItems() {
+  const learned = state.catalog.filter((item) => item.source === "successful_route");
+  return learned.length ? learned : state.catalog;
+}
+
+function learnedPlaygroundId(item, index) {
+  return `learned:${index}:${item.provider || "unknown"}:${item.model || "unknown"}:${item.capability || "unknown"}`;
+}
+
+function localAudioPlaygroundId(item) {
+  return `local-audio:${item.id}`;
+}
+
+function normalizeRouteQueryParameters(item) {
+  const parameters = {...(item.query_parameters || {})};
+  const imageKey = parameters.imgkey || parameters.image_key || parameters.imagekey || item.image_key;
+  delete parameters.imgkey;
+  delete parameters.image_key;
+  delete parameters.imagekey;
+  if (item.capability === "images.edit" && imageKey) parameters.imgkey = imageKey;
+  return parameters;
+}
+
+function directRouteUri(item, parameters = item?.query_parameters || {}) {
+  if (!item) return "Select a learned route to build its direct URI.";
+  const basePath = item.provider_base_path || `/${item.provider}/v1`;
+  const capabilityPath = item.capability_path || CAPABILITY_PATHS[item.capability] || "";
+  const query = new URLSearchParams();
+  const params = {};
+  Object.entries(parameters || {}).forEach(([key, value]) => {
+    if (value === undefined || value === null || value === "") return;
+    if (key === "imgkey" && item.capability === "images.edit") query.set("imgkey", String(value));
+    else params[key] = value;
+  });
+  if (item.capability === "images.edit" && !query.has("imgkey") && item.image_key) {
+    query.set("imgkey", String(item.image_key));
+  }
+  if (Object.keys(params).length) query.set("params", JSON.stringify(params));
+  return `${location.origin}${basePath}${capabilityPath}${query.size ? `?${query.toString()}` : ""}`;
+}
+
+function applyTheme(theme) {
+  const selected = ["dark", "light", "blue"].includes(theme) ? theme : "dark";
+  document.documentElement.dataset.theme = selected;
+  const themes = {dark: ["☼", "Dark theme"], light: ["◐", "Light theme"], blue: ["◑", "Blue-gray theme"]};
+  $("#themeToggle").textContent = themes[selected][0];
+  $("#themeToggle").setAttribute("aria-label", `Theme: ${themes[selected][1]}. Click to change.`);
+  $("#themeToggle").setAttribute("title", `Theme: ${themes[selected][1]} · click to change`);
+  $("#themeToggle").setAttribute("aria-pressed", String(selected !== "light"));
+  $("#themeColor").setAttribute("content", selected === "dark" ? "#0f1723" : selected === "blue" ? "#dce6f2" : "#ffffff");
+}
+
+function initializeTheme() {
+  const stored = localStorage.getItem(THEME_STORAGE_KEY);
+  const selected = stored || "blue";
+  applyTheme(selected);
+}
+
+function setSidebarOpen(open) {
+  const isMobile = matchMedia("(max-width: 900px)").matches;
+  document.body.classList.toggle("sidebar-open", Boolean(open && isMobile));
+  document.body.classList.toggle("sidebar-collapsed", Boolean(!open && !isMobile));
+  const toggle = $("#sidebarToggle");
+  const expanded = Boolean(open);
+  toggle.setAttribute("aria-expanded", String(expanded));
+  toggle.setAttribute("aria-label", expanded ? "Close navigation" : "Open navigation");
+  toggle.setAttribute("title", expanded ? "Close navigation" : "Open navigation");
+  toggle.textContent = expanded ? "‹" : "›";
+}
+
+function closeSidebarAfterNavigation() {
+  if (matchMedia("(max-width: 900px)").matches) setSidebarOpen(false);
+}
+
+$("#sidebarToggle").addEventListener("click", () => {
+  const isMobile = matchMedia("(max-width: 900px)").matches;
+  const currentlyOpen = isMobile
+    ? document.body.classList.contains("sidebar-open")
+    : !document.body.classList.contains("sidebar-collapsed");
+  setSidebarOpen(!currentlyOpen);
+});
+$("#sidebarBackdrop").addEventListener("click", () => setSidebarOpen(false));
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && document.body.classList.contains("sidebar-open")) setSidebarOpen(false);
+});
+window.addEventListener("resize", () => {
+  setSidebarOpen(!matchMedia("(max-width: 900px)").matches);
+});
+
+let toastTimer;
+function toast(message, bad = false) {
+  const element = $("#toast");
+  element.textContent = message;
+  element.style.background = bad ? "#b42318" : "#202426";
+  element.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => element.classList.remove("show"), 3200);
+}
+
+async function api(path, options = {}) {
+  const config = {...options};
+  const mutating = Boolean(config.method && !["GET", "HEAD"].includes(config.method.toUpperCase()));
+  const task = mutating ? window.TankTasks?.begin("Saving changes", {page: state.activePage}) : null;
+  config.headers = {...(options.headers || {})};
+  if (path.includes("/api/agent-control/") || path.includes("/api/v15/admin/maintenance/")) config.headers["x-4my-control"]="1";
+  if (options.body && !(options.body instanceof FormData) && typeof options.body !== "string") {
+    config.headers["content-type"] = "application/json";
+    config.body = JSON.stringify(options.body);
+  }
+  if (config.method && !["GET", "HEAD"].includes(config.method.toUpperCase()) && state.csrf) {
+    config.headers["x-csrf-token"] = state.csrf;
+  }
+  let response;
+  try {
+    response = await fetch(path, config);
+  } catch (error) {
+    task?.fail(error.message || "Network error");
+    throw error;
+  }
+  const contentType = response.headers.get("content-type") || "";
+  const data = contentType.includes("application/json") ? await response.json() : await response.text();
+  if (!response.ok) {
+    const message = data?.detail || data?.error?.message || data?.message || String(data) || `HTTP ${response.status}`;
+    task?.fail(message);
+    throw new Error(message);
+  }
+  task?.complete("Done");
+  return data;
+}
+
+function copyText(value) {
+  navigator.clipboard.writeText(String(value || ""));
+  toast("Copied");
+}
+
+function metric(label, value, detail, percent = null) {
+  const numeric = Number(percent);
+  const className = Number.isFinite(numeric) && numeric >= 90 ? "bad" : Number.isFinite(numeric) && numeric >= 72 ? "warn" : "";
+  return `<article class="metric ${className}"><small>${esc(label)}</small><b>${esc(value)}</b><small>${esc(detail)}</small>${Number.isFinite(numeric) ? `<div class="meter"><span style="width:${Math.max(0, Math.min(100, numeric))}%"></span></div>` : ""}</article>`;
+}
+
+function renderStatus() {
+  const data = state.status;
+  if (!data) return;
+  $("#liveDot").className = "statusdot online";
+  $("#liveLabel").textContent = "Online";
+  const system = data.system || {};
+  const telemetry = data.telemetry || {};
+  const totals = telemetry.totals || {};
+  const requestCount = telemetry.total_requests ?? (
+    Number(totals.complete || 0) + Number(totals.failed || 0) + Number(totals.incomplete || 0)
+  );
+  const modelCount = telemetry.unique_models ?? (telemetry.models || []).length;
+  $("#metrics").innerHTML = [
+    metric("CPU", `${system.cpu_percent ?? 0}%`, `${system.cpu_count ?? 0} logical cores`, system.cpu_percent),
+    metric("Memory", `${system.memory_percent ?? 0}%`, `${system.memory_used_gb ?? 0} / ${system.memory_total_gb ?? 0} GB`, system.memory_percent),
+    metric("Disk", `${system.disk_percent ?? 0}%`, `${system.disk_free_gb ?? 0} GB free`, system.disk_percent),
+    metric("Requests", requestCount, `${totals.complete ?? 0} complete`),
+    metric("Failures", totals.failed ?? 0, `${totals.incomplete ?? 0} incomplete`),
+    metric("Images", telemetry.output_images ?? 0, `${modelCount} models`),
+  ].join("");
+  $("#providerSummary").innerHTML = (data.providers || []).map((provider) => `<span class="chip"><i></i><b>${esc(provider.display_name)}</b><small>${esc(provider.capabilities.length)} routes</small></span>`).join("") || `<div class="empty">No providers are enabled.</div>`;
+  $("#serviceSummary").innerHTML = (data.services || []).map((service) => {
+    const online = service.health?.online;
+    return `<div class="servicebrief ${online ? "online" : ""}"><b>${esc(service.display_name)}</b><small>${online ? `${service.health.latency_ms ?? 0} ms` : esc(service.last_status || "stopped")}</small></div>`;
+  }).join("") || `<div class="empty">No local services are configured.</div>`;
+  const bootstrap = data.bootstrap || {};
+  $("#setupForm").hidden = !bootstrap.required;
+  $("#loginForm").hidden = bootstrap.required || Boolean(state.user);
+  $("#signInButton").textContent = bootstrap.required ? "Set up" : "Sign in";
+  $("#authHeading").textContent = bootstrap.required ? "Create the first administrator" : "Sign in";
+  $("#authSummary").textContent = bootstrap.required
+    ? "Choose a username and password to create the first administrator account."
+    : "Access provider accounts, model profiles, request logs, and system controls.";
+}
+
+async function loadMediaCache() {
+  if (state.user?.role !== "admin") return;
+  const summary = $("#mediaCacheSummary"), details = $("#mediaCacheDetails"), badge = $("#mediaCacheState");
+  if (!summary || summary.dataset.loading === "1") return;
+  summary.dataset.loading = "1";
+  try {
+    const data = await api("/api/v15/media-cache");
+    summary.textContent = `${data.active_items} active item(s) · ${formatBytes(data.encrypted_bytes)} encrypted on disk`;
+    details.textContent = `${data.ram_metadata_items} small RAM index entries · ${data.encrypted_items} encrypted file(s) · ${data.ttl_seconds}s expiry · ${data.path}`;
+    badge.textContent = data.active ? "Active" : "Unavailable";
+    badge.className = `badge ${data.active ? "ok" : "fail"}`;
+  } catch (error) {
+    summary.textContent = `Cache status unavailable: ${error.message}`;
+    badge.textContent = "Unavailable";
+    badge.className = "badge fail";
+  } finally { delete summary.dataset.loading; }
+}
+
+function formatBytes(value) {
+  let bytes = Number(value || 0), unit = "B";
+  for (const next of ["KB", "MB", "GB"]) { if (bytes < 1024) break; bytes /= 1024; unit = next; }
+  return `${bytes.toFixed(unit === "B" ? 0 : 1)} ${unit}`;
+}
+
+async function loadStatus(showHealth = false) {
+  try {
+    state.status = await api(`/api/v15/status?health=${showHealth ? "true" : "false"}`);
+    renderStatus();
+  } catch (error) {
+    $("#liveDot").className = "statusdot offline";
+    $("#liveLabel").textContent = "Unavailable";
+    if (!state.status) toast(error.message, true);
+  }
+}
+
+const guides = {
+  images: [
+    ["Models", "/v1/models"],
+    ["Create", "/v1/images/generations"],
+    ["Edit", "/v1/images/edits"],
+    ["Saved image", "/{provider}/images/{filename}"],
+  ],
+  audio: [
+    ["Models", "/v1/models"],
+    ["Speech", "/v1/audio/speech"],
+    ["Transcribe", "/v1/audio/transcriptions"],
+    ["Translate", "/v1/audio/translations"],
+  ],
+  text: [
+    ["Chat", "/v1/chat/completions"],
+    ["Responses", "/v1/responses"],
+    ["Completions", "/v1/completions"],
+    ["Embeddings", "/v1/embeddings"],
+    ["Video", "/v1/videos/generations"],
+  ],
+  direct: [
+    ["WaveSpeed", "/wavespeed/v1"],
+    ["Replicate", "/replicate/v1"],
+    ["Venice", "/venice/v1"],
+    ["Hugging Face", "/huggingface/v1"],
+  ],
+  cloud: [
+    ["Models", "/cloud/v1/models"],
+    ["Images", "/cloud/v1/images/generations"],
+    ["Audio", "/cloud/v1/audio/speech"],
+    ["Text", "/cloud/v1/chat/completions"],
+    ["Async override", "/cloud/v1/{path}?proxy_mode=async"],
+  ],
+};
+
+function renderGuide(group = "images") {
+  $$("[data-guide]").forEach((button) => button.classList.toggle("active", button.dataset.guide === group));
+  const base = location.origin;
+  $("#endpointGuide").innerHTML = guides[group].map(([label, path], index) => {
+    const id = `guide-${group}-${index}`;
+    return `<div class="endpointrow"><b>${esc(label)}</b><code id="${id}">${esc(base + path)}</code><button type="button" data-copy="${id}">Copy</button></div>`;
+  }).join("");
+}
+
+function renderQueryReference() {
+  const filter = $("#queryFilter").value.trim().toLowerCase();
+  const imageKeyControl = {
+    name: "imgkey",
+    scope: "image edits only",
+    example: "?imgkey=images",
+    description: "The single image-key control. Choose the provider field in the Image key box; this control is omitted from generation requests.",
+  };
+  const unique = new Map();
+  [...state.queryReference, imageKeyControl].forEach((item) => {
+    const name = String(item.name || "").toLowerCase();
+    const scope = String(item.scope || "").toLowerCase();
+    if (name === "image_key" || name === "imagekey" || scope.includes("provider image field")) return;
+    unique.set(`${item.name || ""}|${item.example || ""}`, item);
+  });
+  const items = [...unique.values()].filter((item) => !filter || pretty(item).toLowerCase().includes(filter));
+  $("#queryReference").innerHTML = items.length
+    ? `<b>Control</b><b>Example</b><b>Purpose</b>${items.map((item) => `<code>${esc(item.name || "")}</code><span>${esc(item.example || item.scope || "")}</span><span>${esc(item.description || item.scope || "")}</span>`).join("")}`
+    : `<div class="empty">No controls match this filter.</div>`;
+
+  $("#imageKeyOptions").innerHTML = discoveredImageKeys().map((key) => `<option value="${esc(key)}"></option>`).join("");
+  const queryNames = [...new Set([...unique.values()].map((item) => String(item.name || "").replace(/^(provider|edit|create)\./, "")).filter(Boolean))].sort();
+  $("#queryControlOptions").innerHTML = queryNames.map((name) => `<option value="${esc(name)}"></option>`).join("");
+}
+
+async function loadQueryReference() {
+  const data = await api("/api/v15/query-reference");
+  state.queryReference = data.items || [];
+  renderQueryReference();
+}
+
+async function loadModelCatalog() {
+  const data = await api("/v1/models");
+  state.catalog = (data.data || []).map((item, index) => ({
+    ...item,
+    query_parameters: normalizeRouteQueryParameters(item),
+    _catalogKey: catalogKey(item, index),
+  }));
+  if (state.queryBuilderRouteKey && !catalogItem(state.queryBuilderRouteKey)) {
+    state.queryBuilderRouteKey = "";
+    state.queryBuilderParams = {};
+  }
+  renderQueryReference();
+  renderQueryBuilder();
+  renderModelHub();
+  refreshEmbeddingInstallStatus();
+  if (state.user) renderProfiles();
+}
+
+async function refreshEmbeddingInstallStatus() {
+  const status = $("#embeddingInstallStatus");
+  const button = $("#installEmbeddingsModel");
+  if (!status || !button) return;
+  try {
+    const value = await api("/api/v15/admin/embeddings");
+    status.textContent = value.installing ? "Installing and verifying model…" :
+      value.install_error ? ("Install failed: " + value.install_error) :
+      value.installed ? (value.loaded ? "Installed · loaded in memory" : "Installed · loads on first request") :
+      "Not installed";
+    button.disabled = Boolean(value.installing);
+    button.textContent = value.installing ? "Installing…" : value.installed ? "Reinstall / verify MiniLM" : "Install local MiniLM embeddings";
+    return value;
+  } catch (error) {
+    status.textContent = error.message || "Sign in as an administrator to manage local embeddings.";
+    button.disabled = true;
+  }
+}
+
+function renderModelHub() {
+  const target = $("#modelHubCatalog");
+  if (!target) return;
+  const rows = state.catalog || [];
+  const local = rows.filter((item) => String(item.owned_by || item.provider || "").startsWith("local-") || String(item.owned_by || "").includes("4my-local"));
+  const external = rows.filter((item) => !local.includes(item));
+  const card = (item) => {
+    const capability = item.capability || (item.capabilities || []).join(", ") || "routed model";
+    const ready = item.ready === false ? (item.id === "sentence-transformers/all-MiniLM-L6-v2" ? "Loads on first request" : "Install or start in Local engines") : "Available";
+    const readiness = item.ready === false ? "warn" : "ok";
+    return `<div class="listrow"><div><b>${esc(item.name || item.label || item.id)}</b><small>${esc(item.id)}</small></div><div><span class="badge">${esc(capability)}</span><small>${esc(item.runtime || item.owned_by || "cloud route")}</small></div><div><span class="badge ${readiness}">${ready}</span></div></div>`;
+  };
+  target.innerHTML = rows.length ? rows.map(card).join("") : `<div class="empty"><b>No models were returned for this router key.</b><small>Sign in and configure a local engine or a cloud route.</small></div>`;
+  const embeddings = $("#embeddingHubStatus");
+  if (embeddings) {
+    const items = rows.filter((item) => item.capability === "embeddings" || (item.capabilities || []).includes("embeddings"));
+    embeddings.innerHTML = items.length ? items.map(card).join("") : `<div class="empty"><b>No embedding route is exposed to this key.</b><small>Configure a saved cloud embedding profile, or use the local MiniLM model when its runtime is available.</small><button data-page="playground" type="button">Open embeddings playground</button></div>`;
+  }
+}
+
+function renderQueryBuilder() {
+  const select = $("#queryRoute");
+  const selectedValue = state.queryBuilderRouteKey;
+  const routeFilter = $("#queryRouteFilter").value.trim().toLowerCase();
+  const groups = new Map();
+  learnedCatalogItems().forEach((item) => {
+    if (routeFilter && item._catalogKey !== selectedValue && !pretty({
+      provider: item.provider,
+      model: item.provider_model,
+      id: item.id,
+      capability: item.capability,
+      image_key: item.image_key,
+    }).toLowerCase().includes(routeFilter)) return;
+    const provider = item.provider || item.owned_by || "other";
+    if (!groups.has(provider)) groups.set(provider, []);
+    groups.get(provider).push(item);
+  });
+  select.innerHTML = `<option value="">Select a learned route</option>` + [...groups.entries()].map(([provider, items]) => (
+    `<optgroup label="${esc(provider)}">${items.map((item) => `<option value="${esc(item._catalogKey)}">${esc(item.provider_model || item.id)} · ${esc(item.capability || "unknown")}${item.image_key ? ` · ${esc(item.image_key)}` : ""}</option>`).join("")}</optgroup>`
+  )).join("");
+  select.value = selectedValue;
+
+  const route = catalogItem(selectedValue);
+  const editRoute = route?.capability === "images.edit";
+  const imageField = $("#queryImageKey");
+  imageField.disabled = Boolean(route && !editRoute);
+  imageField.value = editRoute ? String(state.queryBuilderParams.imgkey || route.image_key || "") : "";
+  $("#queryBuilderHint").textContent = !route
+    ? "Choose a learned route. Its successful controls and provider parameters will be loaded into the builder."
+    : editRoute
+      ? `Edit route for ${route.provider}. The image key is sent only to /images/edits; it is never added to generations.`
+      : `${route.capability} route for ${route.provider}. Image keys are disabled because this is not an edit route.`;
+
+  const entries = Object.entries(state.queryBuilderParams);
+  $("#queryParameters").innerHTML = entries.map(([key, value]) => (
+    `<span class="parameteritem"><code>${esc(key)}=${esc(typeof value === "object" ? JSON.stringify(value) : value)}</code><button type="button" title="Remove parameter" aria-label="Remove ${esc(key)}" data-remove-query-param="${esc(encodeURIComponent(key))}">&times;</button></span>`
+  )).join("") || `<span class="formhint">This route has no saved query parameters. Add any provider parameter below.</span>`;
+  $("#queryBuiltModel").textContent = route ? (route.profile_alias || route.provider_model || route.id) : "Select a learned route.";
+  $("#queryBuiltUri").textContent = directRouteUri(route, state.queryBuilderParams);
+}
+
+function selectQueryRoute(key) {
+  const route = catalogItem(key);
+  state.queryBuilderRouteKey = route?._catalogKey || "";
+  state.queryBuilderParams = route ? {...(route.query_parameters || {})} : {};
+  if (route?.capability === "images.edit" && route.image_key) {
+    state.queryBuilderParams.imgkey = route.image_key;
+  } else {
+    delete state.queryBuilderParams.imgkey;
+  }
+  renderQueryBuilder();
+}
+
+function setSignedIn(user, csrf) {
+  if (!user) closeRequestStream();
+  state.user = user;
+  state.csrf = csrf || "";
+  state.scopeUserId = user ? Number(user.id) : null;
+  $("#activeUser").hidden = !user;
+  $("#signOutButton").hidden = !user;
+  $("#signInButton").hidden = Boolean(user);
+  $("#activeUser").textContent = user ? `${user.display_name || user.username} · ${user.role}` : "";
+  $$(".privateonly").forEach((element) => element.hidden = !user);
+  $$(".adminonly").forEach((element) => element.hidden = !user || user.role !== "admin");
+  const viewer = user?.role === "viewer";
+  ["#accountForm", "#profileForm", "#rotateKey", "#logPrivacy"].forEach((selector) => {
+    const element = $(selector);
+    if (element) element.hidden = Boolean(viewer);
+  });
+  if (!user && !["status", "endpoints"].includes(state.activePage)) state.activePage = "status";
+  switchPage(state.activePage, false);
+  if (user?.role === "admin") loadMediaCache().catch(console.error);
+}
+
+function switchPage(page, scroll = true) {
+  let selected = String(page || "status");
+  if (["workspace", "cloud", "logs", "playground", "models", "agents", "local-inference"].includes(selected) && !state.user) selected = "status";
+  if (selected === "admin" && state.user?.role !== "admin") selected = "status";
+  $("#globalCatalogPanel").hidden = state.user?.role !== "admin";
+  state.activePage = selected;
+  document.body.classList.toggle("logs-view-active", selected === "logs");
+  requestAnimationFrame(() => {
+    const shell = $(".sticky-shell");
+    if (shell) document.documentElement.style.setProperty("--sticky-shell-height", `${Math.ceil(shell.getBoundingClientRect().height)}px`);
+  });
+  $$("#primaryTabs [data-page]").forEach((button) => {
+    button.classList.toggle("active", button.dataset.page === selected);
+  });
+  $$('[data-page-panel]').forEach((panel) => {
+    const active = panel.dataset.pagePanel === selected;
+    panel.hidden = !active;
+    panel.classList.toggle("active", active);
+  });
+  $("#adminScopeBar").hidden = !(
+    state.user?.role === "admin" && ["workspace", "cloud", "logs"].includes(selected)
+  );
+  if (selected === "cloud" && state.user) scheduleCloudDiscovery();
+  if (selected === "logs" && state.user) loadLogs().catch(console.error);
+  if (scroll) window.scrollTo({top: 0, behavior: "smooth"});
+}
+
+function openAuthDialog() {
+  const dialog = $("#authDialog");
+  if (!dialog.open) dialog.showModal();
+  const form = $("#setupForm").hidden ? $("#loginForm") : $("#setupForm");
+  setTimeout(() => form.querySelector("input:not([type=hidden])")?.focus(), 0);
+}
+
+function selectedOwnerId() {
+  return Number(state.scopeUserId || state.user?.id || 0);
+}
+
+function selectedOwner() {
+  const ownerId = selectedOwnerId();
+  return state.users.find((item) => Number(item.id) === ownerId) || state.user;
+}
+
+function scopedPath(path) {
+  path = window.routerUrl(path);
+  if (!state.user || state.user.role !== "admin" || selectedOwnerId() === Number(state.user.id)) return path;
+  return `${path}${path.includes("?") ? "&" : "?"}user_id=${encodeURIComponent(selectedOwnerId())}`;
+}
+
+function artifactPath(path, ownerId = null) {
+  path = window.routerUrl(path);
+  if (String(path).includes("user_id=")) return path;
+  if (ownerId && state.user?.role === "admin") {
+    return `${path}${path.includes("?") ? "&" : "?"}user_id=${encodeURIComponent(ownerId)}`;
+  }
+  return scopedPath(path);
+}
+
+function scopedBody(body = {}) {
+  if (!state.user || state.user.role !== "admin" || selectedOwnerId() === Number(state.user.id)) return body;
+  return {...body, user_id: selectedOwnerId()};
+}
+
+async function restoreSession() {
+  let data;
+  try {
+    data = await api("/api/v15/auth/me");
+  } catch (_) {
+    setSignedIn(null, "");
+    return;
+  }
+  setSignedIn(data.user, data.csrf_token);
+  state.keys = data.router_keys || [];
+  try {
+    await loadPrivateData();
+  } catch (error) {
+    toast("Some account settings failed to load: " + error.message, true);
+  }
+}
+
+async function loadPrivateData(refreshAdmin = true) {
+  if (!state.user) return;
+  const [providers, accounts, profiles, modelRouters, keys, imageRetention, learnedRoutes, logPrivacy] = await Promise.all([
+    api(`/api/v15/providers?all=${state.user.role === "admin"}`),
+    api(scopedPath("/api/v15/provider-accounts")),
+    api(scopedPath("/api/v15/model-profiles")),
+    api(scopedPath("/api/v15/model-routers")),
+    api(scopedPath("/api/v15/router-keys")),
+    api(scopedPath("/api/v15/account/image-retention")),
+    api("/api/v15/learned-routes"),
+    api(scopedPath("/api/v15/logs/privacy")),
+  ]);
+  state.providers = providers.items || [];
+  state.accounts = accounts.items || [];
+  state.profiles = profiles.items || [];
+  state.modelRouters = modelRouters.items || [];
+  state.keys = keys.items || [];
+  state.imageRetention = imageRetention || state.imageRetention;
+  state.logPrivacy = Boolean(logPrivacy?.readable);
+  state.learnedRoutes = (learnedRoutes.items || []).map((item, index) => ({...item, _playgroundId: learnedPlaygroundId(item, index)}));
+  renderPrivate();
+  // The account scope is useful immediately.  Do not leave the selector blank
+  // while the broader administrator data set is still loading (or if one of
+  // its optional health/module calls fails).
+  if (state.user.role === "admin") renderAdminScope();
+  if (state.activePage === "logs") await loadLogs();
+  startRequestStream();
+  if (state.user.role === "admin" && refreshAdmin) await loadAdminData();
+}
+
+function renderPrivate() {
+  const urlFor = path => window.routerUrl ? window.routerUrl(path) : path;
+  const base = location.origin + urlFor("/v1");
+  const cloudBase = location.origin + urlFor("/cloud/v1");
+  const owner = selectedOwner();
+  const activeKey = state.keys.find((item) => item.active);
+  $("#clientBaseUrl").textContent = base;
+  $("#clientUserUrl").textContent = location.origin + window.routerUrl("/api/" + encodeURIComponent(owner?.username || state.user.username) + "/v1");
+  $("#clientModelsUrl").textContent = `${base}/models`;
+  $("#clientCloudUrl").textContent = cloudBase;
+  $("#accountOverview").innerHTML = [
+    metric("Account", owner?.role || state.user.role, owner?.username || state.user.username),
+    metric("Provider accounts", state.accounts.length, `${state.accounts.filter((item) => item.enabled).length} enabled`),
+    metric("Model profiles", state.profiles.length, `${new Set(state.profiles.map((item) => item.public_id)).size} model IDs`),
+    metric(
+      "Router key",
+      activeKey?.key_suffix ? `••••••${activeKey.key_suffix}` : "None",
+      activeKey?.recoverable ? "Encrypted and password protected" : "Legacy hash-only key",
+    ),
+  ].join("");
+  $("#overviewModels").innerHTML = state.profiles.map((profile) => `<div class="listrow"><div><b>${esc(profile.public_id)}</b><small>${esc(profile.display_name)}</small></div><div><span class="badge">${esc(profile.capability)}</span><small>${esc(profile.provider_slug)} · ${esc(profile.provider_model)}</small></div><div></div></div>`).join("") || `<div class="empty"><b>No router model IDs are saved.</b><small>Add provider credentials, then open Model profiles and choose a learned route.</small><button type="button" data-open-work-panel="profiles">Open model profiles</button></div>`;
+  $("#retainImageArtifacts").checked = Boolean(state.imageRetention?.retain_image_artifacts);
+  $("#retainImageArtifacts").disabled = state.user.role === "viewer";
+  $("#logPrivacy").checked = state.logPrivacy;
+  renderAccounts();
+  renderProfiles();
+  renderKeys();
+  renderPlayground();
+}
+
+function renderPlayground() {
+  const form = $("#playgroundForm");
+  if (!form) return;
+  const select = form.elements.profile_id;
+  const current = state.playgroundProfileId;
+  const localEmbeddingId = "local-embedding";
+  const localAudio = state.catalog.filter((item) => String(item.owned_by || item.provider || "").startsWith("local-") && item.id && item.capability);
+  const learned = state.learnedRoutes;
+  const trees = state.modelRouters.filter(item => item.enabled && Object.keys(item.bindings || {}).some(cap => PLAYGROUND_DEFAULTS[cap]));
+  const knownSelection = trees.some(item => "router:"+item.id === current) || current === localEmbeddingId || state.profiles.some((profile) => String(profile.id) === String(current)) || learned.some((item) => item._playgroundId === current) || localAudio.some((item) => localAudioPlaygroundId(item) === current);
+  select.innerHTML = `<option value="">Set up a new model below</option><optgroup label="Built-in local models"><option value="${localEmbeddingId}">sentence-transformers/all-MiniLM-L6-v2 · local CPU embeddings</option>${localAudio.map((item) => `<option value="${esc(localAudioPlaygroundId(item))}">${esc(item.id)} · ${esc(item.capability)}</option>`).join("")}</optgroup><optgroup label="Named router models">${trees.map(item => `<option value="router:${item.id}">${esc(item.public_id)}</option>`).join("")}</optgroup><optgroup label="Saved model profiles">${state.profiles.map((profile) => `<option value="${profile.id}">${esc(profile.public_id)} · ${esc(profile.capability)}</option>`).join("") || '<option disabled>No saved model profiles yet</option>'}</optgroup><optgroup label="Successful learned routes">${learned.map((item) => `<option value="${esc(item._playgroundId)}">${esc(item.provider)} · ${esc(item.model)} · ${esc(item.capability)} · ${Number(item.success_count || 0)} completed</option>`).join("") || '<option disabled>No successful routes recorded yet</option>'}</optgroup>`;
+  select.value = knownSelection ? String(current) : "";
+  state.playgroundProfileId = select.value;
+  const selected = state.profiles.find((profile) => String(profile.id) === select.value);
+  const learnedRoute = learned.find((item) => item._playgroundId === select.value);
+  const localEmbedding = select.value === localEmbeddingId;
+  const localAudioModel = localAudio.find((item) => localAudioPlaygroundId(item) === select.value);
+  const tree = trees.find(item => "router:"+item.id === select.value);
+  const validOps = tree ? Object.keys(tree.bindings).filter(cap => PLAYGROUND_DEFAULTS[cap]) : [];
+  const requestedOp = form.elements.capability.value;
+  const capability = localEmbedding ? "embeddings" : (localAudioModel?.capability || learnedRoute?.capability || selected?.capability ||
+    (tree && !validOps.includes(requestedOp) ? validOps[0] : requestedOp) || "images.generate");
+  const setupChanged = form.dataset.loadedSelection !== select.value || form.dataset.loadedOperation !== capability;
+  form.dataset.loadedSelection = select.value;
+  form.dataset.loadedOperation = capability;
+  for (const option of form.elements.capability.options) option.disabled = Boolean(tree && !validOps.includes(option.value));
+  form.elements.capability.value = capability;
+  const previousProvider = form.elements.provider_slug.value;
+  const previousAccount = form.elements.provider_account_id.value;
+  const enabledProviders = state.providers.filter(provider => provider.enabled !== false && provider.enabled !== 0);
+  form.elements.provider_slug.innerHTML = enabledProviders.map(provider => `<option value="${esc(provider.slug)}">${esc(provider.display_name || provider.slug)}</option>`).join("");
+  if (enabledProviders.some(provider => provider.slug === previousProvider)) form.elements.provider_slug.value = previousProvider;
+  if (tree) {
+    form.elements.provider_model.value = tree.public_id;
+    form.elements.endpoint_path.value = PLAYGROUND_DEFAULTS[capability].endpoint;
+    form.elements.attachment_key.value = PLAYGROUND_DEFAULTS[capability].attachment;
+    form.elements.query_controls.value = "{}";
+    form.elements.provider_params.value = "{}";
+  } else if (localEmbedding) {
+    form.elements.provider_model.value = "sentence-transformers/all-MiniLM-L6-v2";
+    form.elements.endpoint_path.value = "embeddings";
+    form.elements.attachment_key.value = "";
+    form.elements.query_controls.value = "{}";
+    form.elements.provider_params.value = "{}";
+    form.elements.payload.value = pretty(PLAYGROUND_DEFAULTS.embeddings.payload);
+  } else if (localAudioModel) {
+    form.elements.provider_model.value = localAudioModel.id;
+    form.elements.endpoint_path.value = PLAYGROUND_DEFAULTS[capability]?.endpoint || "";
+    form.elements.attachment_key.value = PLAYGROUND_DEFAULTS[capability]?.attachment || "";
+    form.elements.query_controls.value = "{}";
+    form.elements.provider_params.value = "{}";
+    form.elements.payload.value = pretty(PLAYGROUND_DEFAULTS[capability]?.payload || {});
+  } else if (learnedRoute) {
+    const pattern = learnedRoute.query_patterns?.[0] || {};
+    form.elements.provider_slug.value = learnedRoute.provider || "";
+    form.elements.provider_model.value = learnedRoute.model || "";
+    form.elements.endpoint_path.value = PLAYGROUND_DEFAULTS[capability]?.endpoint || "";
+    form.elements.attachment_key.value = capability === "images.edit" ? (pattern.image_key || learnedRoute.image_keys?.[0] || "images") : "";
+    form.elements.query_controls.value = pretty(pattern.controls || {});
+    form.elements.provider_params.value = pretty(pattern.provider_params || {});
+    form.elements.payload.value = pretty(PLAYGROUND_DEFAULTS[capability]?.payload || {});
+  } else if (selected) {
+    const account = state.accounts.find(item => String(item.id) === String(selected.provider_account_id));
+    if (account) form.elements.provider_slug.value = account.provider_slug;
+  }
+  form.elements.provider_account_id.innerHTML = '<option value="">Use a request-only key</option>' + state.accounts.filter(account => account.provider_slug === form.elements.provider_slug.value && account.enabled).map(account => `<option value="${account.id}">${esc(account.label)}</option>`).join("");
+  if ([...form.elements.provider_account_id.options].some(option => option.value === previousAccount)) form.elements.provider_account_id.value = previousAccount;
+  if (learnedRoute) {
+    const account = state.accounts.find((item) => item.provider_slug === learnedRoute.provider && item.enabled);
+    if (account) form.elements.provider_account_id.value = String(account.id);
+  }
+  if (selected) {
+    form.elements.provider_account_id.value = String(selected.provider_account_id || "");
+    form.elements.provider_model.value = selected.provider_model || "";
+    form.elements.endpoint_path.value = selected.endpoint_path || (PLAYGROUND_DEFAULTS[capability]?.endpoint || "");
+    form.elements.attachment_key.value = selected.image_key || (PLAYGROUND_DEFAULTS[capability]?.attachment || "");
+    form.elements.query_controls.value = pretty(selected.query_controls || {});
+    form.elements.provider_params.value = pretty(selected.provider_params || {});
+  } else if (!form.elements.endpoint_path.value) {
+    applyPlaygroundCapabilityDefaults(capability, false);
+  }
+  if (setupChanged) {
+    form.elements.payload.value = pretty(PLAYGROUND_DEFAULTS[capability]?.payload || {});
+    syncPlaygroundBasics(form);
+  }
+  const draftReady = Boolean(form.elements.provider_slug.value && (form.elements.provider_account_id.value || form.elements.temporary_key.value.trim()) && form.elements.provider_model.value.trim());
+  const localModel = localEmbedding || Boolean(localAudioModel);
+  const run = form.querySelector("button[type=submit]");
+  run.disabled = Boolean(run.dataset.running) || (!localModel && !tree && !selected && !draftReady) || state.user?.role === "viewer";
+  $("#playgroundRouteHint").textContent = learnedRoute
+    ? (draftReady ? "Working route loaded. Run it; a completed run saves it as your reusable router model." : `Working route loaded. Add/select a saved ${learnedRoute.provider} account in Advanced setup, then Run will be enabled.`)
+    : localModel ? "Built-in local model selected. It runs through the router and needs no provider account."
+      : tree ? "Choose one of this model’s bound operations."
+        : selected ? "This run uses the saved provider connection and settings."
+        : "Choose a successful route or local model. For a new model, open Advanced setup and fill the provider details once.";
+}
+
+function applyPlaygroundCapabilityDefaults(capability, replacePayload = true) {
+  const form = $("#playgroundForm");
+  const defaults = PLAYGROUND_DEFAULTS[capability] || PLAYGROUND_DEFAULTS["images.generate"];
+  form.elements.endpoint_path.value = defaults.endpoint;
+  form.elements.attachment_key.value = defaults.attachment;
+  if (replacePayload) form.elements.payload.value = pretty(defaults.payload);
+  syncPlaygroundBasics(form);
+}
+
+async function fileAsDataUri(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error || new Error("Could not read attachment."));
+    reader.readAsDataURL(file);
+  });
+}
+
+function renderAccounts() {
+  const select = $("#accountForm [name=provider_id]");
+  select.innerHTML = state.providers.map((provider) => `<option value="${provider.id}">${esc(provider.display_name)} (${esc(provider.slug)})</option>`).join("");
+  const editable = state.user.role !== "viewer";
+  $("#accountList").innerHTML = state.accounts.map((account) => `<div class="listrow"><div><b>${esc(account.provider_name)}</b><small>${esc(account.label)}</small></div><div><span class="badge ${account.enabled ? "ok" : "warn"}">${account.enabled ? "Enabled" : "Disabled"}</span><small>${account.has_secret ? "Credential stored" : "No credential"}</small></div><div class="actions">${editable ? `<button type="button" data-discover-account="${account.id}">Select models</button><button type="button" data-edit-account="${account.id}">Edit</button><button class="danger" type="button" data-delete-account="${account.id}">Delete</button>` : ""}</div></div>`).join("") || `<div class="empty"><b>No provider credentials are saved for this account.</b><small>Select a provider, enter its API key, and save it. Model profiles cannot be saved until this step is complete.</small></div>`;
+}
+
+function renderProfileSetupGuide() {
+  const activeKey = state.keys.some((item) => item.active);
+  const done = [state.accounts.length > 0, learnedCatalogItems().length > 0, state.profiles.length > 0, activeKey];
+  const current = done.findIndex((value) => !value);
+  const steps = [
+    ["1. Provider account", "Save the provider API key under Provider accounts."],
+    ["2. Learned route", "Run a successful direct request or choose a discovered catalog route."],
+    ["3. Model profile", "Use the route, verify its image key and parameters, then save."],
+    ["4. Client", "Use the router key with /v1 and select the saved public model ID."],
+  ];
+  $("#profileSetupGuide").innerHTML = steps.map(([title, detail], index) => (
+    `<div class="setupstep ${done[index] ? "done" : index === current ? "current" : ""}"><b>${title}</b><small>${detail}</small></div>`
+  )).join("");
+}
+
+function renderLearnedProfiles() {
+  const filter = $("#profileCatalogFilter").value.trim().toLowerCase();
+  const capability = $("#profileCatalogCapability").value;
+  const available = learnedCatalogItems();
+  const items = available.filter((item) => {
+    if (capability && item.capability !== capability) return false;
+    if (!filter) return true;
+    return pretty({
+      id: item.id,
+      provider: item.provider,
+      model: item.provider_model,
+      capability: item.capability,
+      image_key: item.image_key,
+      query: item.query_string,
+    }).toLowerCase().includes(filter);
+  });
+  const editable = state.user.role !== "viewer";
+  $("#learnedProfileList").innerHTML = items.map((item) => {
+    const learned = item.source === "successful_route";
+    const detail = item.image_key ? `image key: ${item.image_key}` : (item.query_string || "No saved query parameters");
+    return `<div class="listrow"><div><b>${esc(item.provider_model || item.id)}</b><small>${esc(item.id)}</small></div><div><span class="badge ${learned ? "ok" : ""}">${esc(item.capability || "unknown")}</span><small>${esc(item.provider || item.owned_by || "unknown")} · ${esc(detail)}${learned ? ` · ${Number(item.success_count || 0)} successful` : " · provider catalog"}</small></div><div class="actions">${editable ? `<button type="button" data-use-catalog-route="${esc(item._catalogKey)}">Use route</button>` : ""}<button type="button" data-copy-catalog-uri="${esc(item._catalogKey)}">Copy URI</button><button type="button" data-detail-catalog-route="${esc(item._catalogKey)}">JSON</button></div></div>`;
+  }).join("") || `<div class="empty"><b>${available.length ? "No learned routes match this filter." : "No routes are available yet."}</b><small>${available.length ? "Clear the filters to see the learned routes. The complete discovery response remains available at /v1/models." : "Complete one successful direct provider request. The proxy adds its provider, model, capability, image key, and query controls here."}</small></div>`;
+}
+
+function setTransportControls(form, controls = {}) {
+  for (const key of EXIF_INPUTS) {
+    if (form.elements["exif_"+key]) form.elements["exif_"+key].value = controls.output_exif?.[key] || "";
+  }
+  if (form.elements.output_format_mode) form.elements.output_format_mode.value = controls.return_passthrough === true ? "passthrough" : (controls.return_format || (controls.return_passthrough === false ? "auto" : ""));
+  const response = String(controls.response_format || controls.return_mode || "").toLowerCase();
+  const url = controls.return_url;
+  const b64 = controls.return_b64;
+  form.elements.client_return_mode.value = controls.client_return_mode === "quad" ? "quad"
+    : controls.client_return_mode === "provider" || controls.response_delivery === "provider" ? "provider"
+    : url === false && b64 !== false ? "b64_only"
+    : b64 === false && url !== false ? "url_only"
+      : response === "url" || response === "link" ? "url"
+        : response === "b64_json" || response === "base64" || response === "b64" ? "b64"
+          : ["both", "base64_first"].includes(controls.client_return_order) ? "b64"
+            : controls.client_return_order === "url_first" ? "url" : "global";
+  form.elements.provider_input_mode.value = ["auto", "b64", "url"].includes(controls.provider_input_mode) ? controls.provider_input_mode : "auto";
+  form.elements.provider_output_mode.value = ["auto", "b64", "url"].includes(controls.provider_output_mode) ? controls.provider_output_mode : "auto";
+  const proxyMode = String(
+    controls.proxy_mode || controls.transport_mode || controls.sync_mode || controls.proxy?.mode || "",
+  ).toLowerCase();
+  form.elements.proxy_mode.value = ["sync", "async"].includes(proxyMode) ? proxyMode : "auto";
+  form.elements.link_client_return.checked = Boolean(controls.link_client_return);
+}
+
+function transportControlsFromForm(form, controls) {
+  const result = {...(controls || {})};
+  if (form.elements.output_format_mode) {
+    const format = form.elements.output_format_mode.value;
+    delete result.return_format; delete result.return_passthrough;
+    if (format) result.return_passthrough = format === "passthrough";
+    if (["webp","jpeg","png"].includes(format)) result.return_format = format;
+  }
+  ["response_format", "return_mode", "return_url", "return_b64", "client_return_mode", "client_return_order", "response_delivery", "provider_input_mode", "provider_output_mode", "proxy_mode", "transport_mode", "sync_mode", "sync", "async"].forEach((key) => delete result[key]);
+  const clientMode = form.elements.client_return_mode.value;
+  if (clientMode === "url") { result.client_return_mode = "both"; result.client_return_order = "url_first"; }
+  if (clientMode === "b64") { result.client_return_mode = "both"; result.client_return_order = "base64_first"; }
+  if (clientMode === "quad") result.client_return_mode = "quad";
+  if (clientMode === "b64_only") { result.return_b64 = true; result.return_url = false; }
+  if (clientMode === "url_only") { result.return_b64 = false; result.return_url = true; }
+  if (clientMode === "provider") result.client_return_mode = "provider";
+  if (form.elements.provider_input_mode.value !== "auto") result.provider_input_mode = form.elements.provider_input_mode.value;
+  if (form.elements.provider_output_mode.value !== "auto") result.provider_output_mode = form.elements.provider_output_mode.value;
+  if (["sync", "async"].includes(form.elements.proxy_mode.value)) result.proxy_mode = form.elements.proxy_mode.value;
+  if (form.elements.link_client_return.checked) {
+    result.link_client_return = true;
+    if (form.elements.provider_output_mode.value === "b64") result.response_format = "b64_json";
+    if (form.elements.provider_output_mode.value === "url") result.response_format = "url";
+  }
+  return result;
+}
+
+const ROUTER_CAPABILITIES = [
+  ["chat", "Chat", ["chat", "responses", "completions"]],
+  ["vision", "Vision chat", ["chat", "responses", "completions"]],
+  ["embeddings", "Embeddings", ["embeddings"]],
+  ["images.generate", "Image generation", ["images.generate"]],
+  ["images.edit", "Image editing", ["images.edit"]],
+  ["video.generate","Video generation",["video.generate"]],
+  ["video.edit","Video editing",["video.edit"]],
+  ["audio.speech", "Text to speech", ["audio.speech"]],
+  ["audio.transcribe", "Speech to text", ["audio.transcribe"]],
+  ["audio.translate", "Audio translation", ["audio.translate"]],
+];
+function renderModelRouters() {
+  renderCloudChoices();
+  if (state.activePage === "cloud") scheduleCloudDiscovery();
+  const form = $("#modelRouterForm");
+  if (!form) return;
+  const editable = state.user?.role !== "viewer";
+  const bindings = form.elements.id.value
+    ? (state.modelRouters.find((item) => String(item.id) === String(form.elements.id.value))?.bindings || {})
+    : {};
+  const localChoices = [
+    ...state.catalog.filter(m => m.owned_by === "local-whisper" && (m.installed || m.loaded) && m.capabilities?.includes("audio.transcribe") && m.id !== "faster-whisper")
+      .map(m => ({id:"local:whisper:"+m.id, capability:"audio.transcribe", display_name:"Whisper "+m.id, provider_slug:"Local Whisper", provider_model:m.id})),
+    {id:"local:audio:moonshine-en", capability:"audio.transcribe", display_name:"Moonshine STT", provider_slug:"Local audio", provider_model:"moonshine-en"},
+    {id:"local:audio:faster-whisper", capability:"audio.transcribe", display_name:"Faster Whisper STT", provider_slug:"Local audio", provider_model:"faster-whisper"},
+    {id:"local:audio:moonshine-tts", capability:"audio.speech", display_name:"Moonshine TTS", provider_slug:"Local audio", provider_model:"moonshine-tts"},
+    {id:"local:audio:pocket-tts", capability:"audio.speech", display_name:"Pocket TTS", provider_slug:"Local audio", provider_model:"pocket-tts"},
+    {id:"local:audio:edge-tts", capability:"audio.speech", display_name:"Edge TTS", provider_slug:"Local audio", provider_model:"edge-tts"},
+    {id:"local:embeddings:minilm", capability:"embeddings", display_name:"MiniLM embeddings", provider_slug:"Local vector", provider_model:"sentence-transformers/all-MiniLM-L6-v2"},
+  ];
+  $("#routerBindings").innerHTML = ROUTER_CAPABILITIES.map(([key, label, caps]) => {
+    const choices = state.profiles.filter((profile) => profile.enabled && caps.includes(profile.capability))
+      .map((profile) => ({...profile, route_value:String(profile.id), source_label:profile.provider_slug}))
+      .concat(localChoices.filter((item) => caps.includes(item.capability)).map((item) => ({...item, route_value:item.id, source_label:item.provider_slug})));
+    const selected = new Set((bindings[key] || []).map(String));
+    return '<fieldset class="router-binding"><legend>' + esc(label) + '</legend>' +
+      (choices.map((profile) => '<label class="checkline"><input type="checkbox" data-router-cap="' + esc(key) + '" value="' + esc(profile.route_value) + '"' +
+        (selected.has(String(profile.route_value)) ? " checked" : "") + (editable ? "" : " disabled") + '>' +
+        '<span>' + esc(profile.display_name || profile.public_id) + '<small>' + esc(profile.source_label) + ' / ' + esc(profile.provider_model) + '</small></span></label>').join("") ||
+        '<small>No saved profiles for this capability.</small>') + '</fieldset>';
+  }).join("");
+  $("#modelRouterForm button[type=submit]").disabled = !editable;
+  $("#modelRouterList").innerHTML = state.modelRouters.map((item) => {
+    const routes = Object.entries(item.bindings || {}).map(([cap, ids]) => cap + ': ' + ids.length).join(' · ');
+    return '<div class="listrow"><div><b>' + esc(item.display_name || item.public_id) + '</b><small>' + esc(item.public_id) + '</small></div>' +
+      '<div><span class="badge ' + (item.enabled ? "ok" : "warn") + '">' + (item.ai_routing_enabled ? "AI routing" : "First saved route") + '</span><small>' + esc(routes || "No routes") + '</small></div>' +
+      '<div class="actions">' + (editable ? '<button type="button" data-edit-router-tree="' + item.id + '">Edit</button><button class="danger" type="button" data-delete-router-tree="' + item.id + '">Delete</button>' : "") + (state.user.role === "admin" ? '<button type="button" data-model-keys="router:' + item.id + '">API keys</button><button type="button" data-share-router="' + item.id + '">Global visibility</button>' : "") + '</div></div>';
+  }).join("") || '<div class="empty"><b>No named router models yet.</b><small>Save a name and select one or more routes for the capabilities you want to expose.</small></div>';
+}
+function renderProfiles() {
+  const select = $("#profileForm [name=provider_account_id]");
+  select.innerHTML = state.accounts.length
+    ? `<option value="">Select a provider account</option>${state.accounts.map((account) => `<option value="${account.id}">${esc(account.provider_name)} · ${esc(account.label)}</option>`).join("")}`
+    : `<option value="">Add a provider account first</option>`;
+  const editable = state.user.role !== "viewer";
+  $("#profileForm button[type=submit]").disabled = !state.accounts.length;
+  $("#providerAccountRequired").hidden = Boolean(state.accounts.length);
+  $("#profileList").innerHTML = state.profiles.map((profile) => `<div class="listrow"><div><b>${esc(profile.public_id)}</b><small>${esc(profile.display_name)}</small></div><div><span class="badge ${profile.enabled ? "ok" : "warn"}">${esc(profile.capability)}</span><small>${esc(profile.provider_slug)} · ${esc(profile.provider_model)}${profile.image_key ? ` · imgkey=${esc(profile.image_key)}` : ""}</small></div><div class="actions">${editable ? `<button type="button" data-edit-profile="${profile.id}">Edit</button>` : ""}<button type="button" data-detail-profile="${profile.id}">JSON</button>${editable ? `<button class="danger" type="button" data-delete-profile="${profile.id}">Delete</button>` : ""} ${state.user.role==="admin"?`<button type="button" data-model-keys="profile:${profile.id}">API keys</button>`:""}</div></div>`).join("") || `<div class="empty"><b>No model profiles are saved for this account.</b><small>Choose Use route below. The form will load the working provider model, capability, image key, and query parameters.</small></div>`;
+  renderProfileSetupGuide();
+  renderLearnedProfiles();
+  renderModelRouters();
+}
+
+function fillProfileFromCatalog(item) {
+  if (!item) return;
+  const form = $("#profileForm");
+  resetForm(form);
+  const account = state.accounts.find((candidate) => candidate.provider_slug === item.provider);
+  form.elements.provider_account_id.value = account ? String(account.id) : "";
+  form.elements.public_id.value = item.id || `${item.provider}:${item.provider_model}`;
+  form.elements.display_name.value = item.provider_model || item.id || "";
+  form.elements.provider_model.value = item.provider_model || "";
+  form.elements.capability.value = item.capability || "images.generate";
+  form.elements.endpoint_path.value = "";
+  form.elements.image_key.value = item.capability === "images.edit" ? (item.image_key || "images") : "";
+  form.elements.query_controls.value = pretty(item.controls || {});
+  form.elements.provider_params.value = pretty(item.provider_params || {});
+  setTransportControls(form, item.controls || {});
+  form.elements.enabled.checked = true;
+  if (!account) {
+    $(".formerror", form).textContent = `Add a ${item.provider} provider account before saving this route.`;
+  }
+  if (!$("#cloudProfileDialog").open) $("#cloudProfileDialog").showModal();
+}
+
+function renderKeys() {
+  $("#keyList").innerHTML = state.keys.map((key) => `<div class="listrow"><div><b>${esc(key.name)}</b><small>${esc(key.key_prefix)}…${esc(key.key_suffix)}</small></div><div><span class="badge ${key.active ? "ok" : "warn"}">${key.active ? "Active" : "Revoked/expired"}</span><small>${esc(key.inference_enabled ? "inference + read diagnostics" : (key.access_scope || "full"))} access · ${key.recoverable ? "encrypted recovery" : "legacy hash-only"}</small></div><div><small>Last used ${formatDate(key.last_used_at)} · expires ${key.expires_at ? formatDate(key.expires_at) : "never"}</small><button type="button" class="secondary" data-key-usage="${key.id}">Usage and limits</button><button type="button" class="secondary" data-model-access="${key.id}">Model access</button><button class="secondary" type="button" data-revoke-router-key="${key.id}" ${key.active ? "" : "disabled"}>Revoke</button></div></div>`).join("") || `<div class="empty">No router key exists.</div>`;
+  const ownAccount = selectedOwnerId() === Number(state.user?.id || 0);
+  const picker = $("#keyPicker");
+  const previous = picker.value;
+  const active = state.keys.filter(key => key.active);
+  picker.replaceChildren(...active.map(key => new Option(key.name + " · …" + key.key_suffix, String(key.id))));
+  if (active.some(key => String(key.id) === previous)) picker.value = previous;
+  $("#keyPickerLabel").hidden = !ownAccount;
+  const activeKey = active.find(key => String(key.id) === picker.value);
+  picker.onchange = () => { clearKeyOutput(); renderKeys(); };
+
+  $("#revealKey").hidden = !ownAccount;
+  $("#revealKey").disabled = !activeKey?.recoverable;
+  $("#revealKey").textContent = activeKey?.recoverable ? "Show API key" : "Legacy key cannot be shown";
+  $("#rotateKey").textContent = ownAccount ? "Replace API key" : "Replace selected account key";
+}
+
+
+let logPage = 1, logLoading = false;
+function logCapability(item) {
+ const cap=item&&(item.request_capture||item.input)||{},v=String(cap.capability||item.capability||item.endpoint||item.path||"").toLowerCase();
+ if(v.includes("video"))return "video";
+ if(v.includes("audio.speech")||v.includes("tts")||v.includes("/speech"))return "tts";
+ if(v.includes("audio.trans")||v.includes("transcri")||v.includes("stt"))return "stt";
+ if(v.includes("image")||v.includes("generation")||v.includes("edit"))return "images";
+ if(v.includes("chat")||v.includes("completion")||v.includes("response")||v.includes("text"))return "text";
+ return "other";
+}
+function logPageButtons(total,size=25){
+ const pages=Math.max(1,Math.ceil(total/size));logPage=Math.min(Math.max(1,logPage),pages);
+ const nums=new Set([1,pages]);for(let n=Math.max(1,logPage-2);n<=Math.min(pages,logPage+2);n++)nums.add(n);
+ const sorted=[...nums].sort((a,b)=>a-b),parts=['<button type="button" class="secondary log-page-button" data-log-page="'+(logPage-1)+'" aria-label="Previous page" '+(logPage<=1?"disabled":"")+'>&lt;</button>'];let prev=0;
+ for(const n of sorted){if(prev&&n-prev>1)parts.push('<span class="log-page-gap">…</span>');parts.push('<button type="button" class="secondary log-page-button '+(n===logPage?"active":"")+'" data-log-page="'+n+'" '+(n===logPage?'aria-current="page"':"")+'>'+n+'</button>');prev=n}
+ parts.push('<button type="button" class="secondary log-page-button" data-log-page="'+(logPage+1)+'" aria-label="Next page" '+(logPage>=pages?"disabled":"")+'>&gt;</button>');
+ $("#logPager").innerHTML='<div class="log-page-controls">'+parts.join("")+'</div><span class="log-page-summary">Page '+logPage+' of '+pages+' · '+(total?(logPage-1)*size+1:0)+'–'+Math.min(total,logPage*size)+' of '+total+'</span>';
+ $$("#logPager [data-log-page]").forEach(b=>b.onclick=()=>{const n=Number(b.dataset.logPage);if(n<1||n>pages||n===logPage)return;logPage=n;loadLogs();$("#logToolbar").scrollIntoView({behavior:"smooth",block:"start"})});
+}
+function renderRequestLogRows(items){return items.map((item,i)=>{
+ const status=item.status==="complete"?"ok":item.status==="failed"?"fail":"warn";
+ const label=item.status==="complete"?(item.delivery?.receipt?"Client confirmed":item.delivery?.body_send_complete?"Response sent":"Provider complete · delivery not recorded"):item.status;
+ const mediaItems=(item.retained_media_urls||item.retained_image_urls||[]).map((url,j)=>{
+  const u=artifactPath(url,item.retained_owner_id),m=item.retained_media?.[j]||{},name=String(m.name||u.split("/").pop()||""),ext=String(m.format||name.split(".").pop()||"").toLowerCase();
+  let preview;if(["mp3","wav","ogg","m4a","aac","flac"].includes(ext))preview='<audio class="log-audio-preview" controls preload="none" src="'+esc(u)+'"></audio>';
+  else if(["mp4","webm","mov","m4v","avi"].includes(ext))preview='<video class="log-video-preview" controls preload="metadata" muted playsinline src="'+esc(u)+'"></video>';
+  else preview='<button type="button" class="logthumb" data-media-url="'+esc(u)+'"><img src="'+esc(u)+'" alt="Generated output '+(j+1)+'" loading="lazy"></button>';
+  const download='<a class="log-action-link" href="'+esc(u)+'" download>Download media'+(j?' '+(j+1):'')+'</a>';
+  return {preview,download,caption:name+(m.width&&m.height?" · "+m.width+" × "+m.height:"")};
+ });
+ const media=mediaItems.map(x=>'<span class="log-media-item">'+x.preview+'<small class="log-caption">'+esc(x.caption)+'</small></span>').join("");
+ const downloads=mediaItems.map(x=>x.download).join("");
+ const ai=state.user?'<button type="button" class="secondary" data-log-analyze="'+esc(item.request_id)+'">AI review</button>':"";
+ return '<article class="listrow"><div><b>'+esc(item.created_at_text||formatDate(item.created_at))+'</b><small>'+esc(item.request_id)+'</small></div><div><span class="badge '+status+'">'+esc(label)+'</span><small>'+esc(item.provider)+' · '+esc(item.endpoint)+'</small></div><div><b>'+esc(item.model)+'</b><small>'+esc(item.error||item.error_text||item.stage||"")+'</small><small class="log-caption">'+(item.target?"Target: "+esc(pretty(item.target)):"")+'</small></div><div><div class="logthumbs">'+media+'</div><small class="log-caption">'+(item.client_media||[]).map(m=>"Client: "+esc(pretty(m.base64||m.url||{}))+" · "+esc((m.channels||[]).join(", "))).join("; ")+'</small></div><div class="actions"><button type="button" data-log-index="'+i+'">Details / JSON</button>'+downloads+'<button type="button" class="secondary" data-log-export="'+i+'">Full JSON export</button>'+ai+'</div></article>';
+}).join("")||'<div class="empty">No logs match this filter.</div>'}
+function renderExternalLogRows(items){return items.map((item,i)=>{
+ const failed=item.status==="failed",ai=state.user?.role==="admin"?'<button type="button" class="secondary" data-log-ai-context="'+i+'">AI review</button>':"";
+ return '<article class="listrow"><div><b>'+esc(item.created_at_text||formatDate(item.created_at||item.created||Date.now()/1000))+'</b><small>'+esc(item.id||item.request_id||item.source||"")+'</small></div><div><span class="badge '+(failed?"fail":"ok")+'">'+esc(item.severity||item.status)+'</span><small>'+esc(item.category||item.source||"Log event")+'</small></div><div class="log-message">'+esc(String(item.message||item.category||"").slice(0,5000))+'</div><div class="actions"><button type="button" data-log-index="'+i+'">Details / JSON</button>'+ai+'</div></article>';
+ }).join("")||'<div class="empty">No logs match this filter.</div>'}
+async function loadLogs(){
+ if(!state.user||state.activePage!=="logs"||logLoading)return;logLoading=true;const list=$("#logList");
+ try{
+  const source=$("#logSource")?.value||"requests",admin=state.user.role==="admin";
+  for(const opt of $$("#logSource option[data-admin-only]"))opt.disabled=!admin;
+  if(!admin&&["application","inference-capture"].includes(source))$("#logSource").value="requests";
+  const selected=$("#logSource").value||"requests";$("#logCapability").disabled=selected!=="requests";
+  let records=[],external=selected!=="requests";
+  if(selected==="requests"){
+   const query=String($("#logSearch").value||"").trim();
+   const data=await api(scopedPath("/api/v15/logs?status="+encodeURIComponent($("#logStatus").value)+"&sort="+encodeURIComponent($("#logSort").value)+"&limit=500&search="+encodeURIComponent(query)));
+   records=data.items||[];const cap=$("#logCapability").value;if(cap)records=records.filter(x=>logCapability(x)===cap);
+  }else{
+   let data={};
+   if(selected==="agent" || selected==="api-capture")data=await api("/api/agent-control/logs?limit=200"+(selected==="api-capture"?"&category=api-capture":""));
+   else if(selected==="application")data=await api("/api/agent-control/logs/system?source=application&lines=500");
+   else data=await api("/api/agent-control/logs/system?source=inference-capture&lines=300");
+   if(selected==="agent" || selected==="api-capture")records=(data.events||[]).map(e=>({kind:"external",id:e.id,created_at:e.created,created_at_text:formatDate(e.created),category:e.category,severity:e.severity,status:e.severity==="error"?"failed":"complete",message:pretty(e.data),detail:e}));
+   else records=(data.records||data.lines||[]).map((r,i)=>{const msg=typeof r==="string"?r:pretty(r),stamp=typeof r==="object"&&(r.created_at||r.captured_at||r.timestamp)||0,match=typeof r==="string"?r.match(/^(\S+\s+\S+)/):null,fail=/\b(error|critical|exception|failed)\b/i.test(msg);return {kind:"external",id:String(i+1),created_at:stamp?Date.parse(stamp)/1000:0,created_at_text:stamp?String(stamp).replace("T"," ").replace("Z",""):match&&match[1]||"",category:selected==="application"?"Service / CLI":"Inference payload capture",source:selected,severity:fail?"error":"info",status:fail?"failed":"complete",message:msg,detail:r}});
+   if(data.available===false)list.innerHTML='<div class="empty">'+esc(data.reason||"Log source unavailable.")+'</div>';
+  }
+  const q=String($("#logSearch").value||"").trim().toLowerCase();if(external&&q)records=records.filter(x=>JSON.stringify(x).toLowerCase().includes(q));
+  if(external&&$("#logStatus").value)records=records.filter(x=>x.status===$("#logStatus").value);
+  const pages=Math.max(1,Math.ceil(records.length/25));logPage=Math.min(Math.max(1,logPage),pages);const items=records.slice((logPage-1)*25,logPage*25);
+  list.innerHTML=external?renderExternalLogRows(items):renderRequestLogRows(items);list._items=items;logPageButtons(records.length);
+ }catch(e){list.innerHTML='<div class="empty">Could not load logs: '+esc(e.message)+'</div>'}finally{logLoading=false}
+}
+setInterval(()=>{if(state.activePage==="logs"&&!document.hidden&&($("#logSource")?.value||"requests")!=="requests"&&!logLoading)loadLogs()},5000);
+function renderLiveProgress(payload) {
+  window.TankTasks?.syncRemote(payload);
+  if (state.activePage === "logs" && ($("#logSource")?.value||"requests")==="requests" && !renderLiveProgress.pending) {
+    renderLiveProgress.pending = setTimeout(() => { renderLiveProgress.pending = null; loadLogs().catch(console.error); }, 700);
+  }
+}
+
+function closeRequestStream() {
+  if (state.requestStream) {
+    state.requestStream.close();
+    state.requestStream = null;
+  }
+}
+
+function startRequestStream() {
+  closeRequestStream();
+  if (!state.user || !$("#logList")) return;
+  const source = new EventSource(scopedPath("/api/v15/logs/stream?limit=100"));
+  state.requestStream = source;
+  source.onopen = () => {
+    $("#requestStreamState").textContent = `Live · ${new Date().toLocaleTimeString()}`;
+    $("#requestStreamState").className = "streamstate online";
+  };
+  source.addEventListener("progress", (event) => {
+    try {
+      renderLiveProgress(JSON.parse(event.data));
+      $("#requestStreamState").textContent = `Live · ${new Date().toLocaleTimeString()}`;
+      $("#requestStreamState").className = "streamstate online";
+    } catch (error) {
+      console.error("Live progress payload failed", error);
+    }
+  });
+  source.addEventListener("error", (event) => {
+    try {
+      const payload = JSON.parse(event.data);
+      $("#requestStreamState").textContent = payload.message || "Stream error; reconnecting";
+    } catch (_) {
+      $("#requestStreamState").textContent = "Reconnecting…";
+    }
+    $("#requestStreamState").className = "streamstate offline";
+  });
+  source.onerror = () => {
+    $("#requestStreamState").textContent = "Reconnecting…";
+    $("#requestStreamState").className = "streamstate offline";
+  };
+}
+
+async function loadAdminData() {
+  const outcome = encodeURIComponent(state.auditOutcome || "");
+  const days = encodeURIComponent(state.auditDays || "7");
+  const [users, agentSettings, audit, apiRequests, auditEvents] = await Promise.all([
+    api("/api/v15/admin/users"),
+    api("/api/agent-control/settings"),
+    api(`/api/v15/admin/audit?kind=login&outcome=${outcome}&limit=250`),
+    api(`/api/v15/admin/api-requests?outcome=${outcome}&days=${days}&limit=500`),
+    api(`/api/v15/admin/audit?kind=events&outcome=${outcome}&limit=250`),
+  ]);
+  state.users = users.items || [];
+  state.agentSettings = agentSettings || {};
+  state.audit = audit.items || [];
+  state.apiRequests = apiRequests.items || [];
+  state.auditEvents = auditEvents.items || [];
+  renderAdminScope();
+  renderUsers();
+  renderProviders();
+  const assistance = $("#assistantOptionsForm");
+  for (const key of ["auto_diagnose_failures", "capture_enabled", "capture_response"]) assistance.elements[key].checked = Boolean(state.agentSettings[key]);
+  assistance.elements.capture_retention_days.value = state.agentSettings.capture_retention_days ?? 7;
+  assistance.elements.capture_storage_mb.value = state.agentSettings.capture_storage_mb ?? 128;
+  renderAudit(state.audit, state.apiRequests, state.auditEvents);
+}
+
+function renderAdminScope() {
+  const select = $("#adminScope");
+  if (!select || state.user?.role !== "admin") return;
+  // An administrator always has one valid scope: their own account.  The
+  // wider list is loaded separately and must never make this selector empty.
+  const scopeUsers = state.users.length ? state.users : [state.user];
+  const validIds = new Set(scopeUsers.map((item) => Number(item.id)));
+  if (!validIds.has(selectedOwnerId())) state.scopeUserId = Number(state.user.id);
+  select.innerHTML = scopeUsers.map((user) => `<option value="${user.id}">${esc(user.display_name || user.username)} · ${esc(user.role)} · ${esc(user.username)}</option>`).join("");
+  select.value = String(selectedOwnerId());
+}
+
+$("#showDisabledUsers").addEventListener("change", renderUsers);
+function renderUsers() {
+  $("#userList").innerHTML = state.users.filter(user => user.active || $("#showDisabledUsers").checked).map((user) => `<div class="listrow"><div><b>${esc(user.display_name || user.username)}</b><small>${esc(user.username)}</small></div><div><span class="badge ${user.active ? "ok" : "warn"}">${esc(user.role)}</span>${user.stale_90d ? '<span class="badge fail">stale &gt;90d</span>' : ''}<small>${user.key_count} active key(s) · last activity ${formatDate(user.last_activity_at || user.last_login_at)}</small></div><div class="actions"><button type="button" data-toggle-user="${user.id}" data-active="${user.active ? "1" : "0"}">${user.active ? "Disable" : "Enable"}</button><button type="button" data-reset-password="${user.id}">Reset password</button></div></div>`).join("");
+}
+
+function renderProviders() {
+  $("#providerList").innerHTML = state.providers.map((provider) => `<div class="listrow"><div><b>${esc(provider.display_name)}</b><small>${esc(provider.slug)}</small></div><div><span class="badge ${provider.enabled ? "ok" : "warn"}">${esc(provider.driver)}</span><small>${esc(provider.capabilities.join(", "))}</small></div><div class="actions"><button type="button" data-edit-provider="${provider.id}">Edit</button></div></div>`).join("");
+}
+
+function renderServices() {
+  $("#serviceList").innerHTML = state.services.map((service) => {
+    const health = service.health || {};
+    return `<article class="servicecard" data-service="${esc(service.slug)}"><header><div><h3>${esc(service.display_name)}</h3><small>Private router-managed engine</small></div><span class="badge ${health.online ? "ok" : service.last_status === "install_failed" ? "fail" : "warn"}">${health.online ? "Online" : esc(service.last_status)}</span></header><dl><dt>Installed</dt><dd>${service.installed ? "Yes" : "No"}</dd><dt>Process</dt><dd>${service.process_running ? "Running" : "Stopped"}</dd></dl><div class="actions"><button type="button" data-service-action="install">Install</button><button type="button" data-service-action="start">Start</button><button class="danger" type="button" data-service-action="stop">Stop</button><button class="secondary" type="button" data-service-action="log">Log</button></div></article>`;
+  }).join("");
+}
+
+function renderModules() {
+  $("#moduleList").innerHTML = state.modules.map((item) => `<div class="listrow"><div><b>${esc(item.path)}</b><small>${esc(item.area)} · ${item.size} bytes</small></div><div><small>${formatDate(item.updated_at)}</small></div><div class="actions"><button type="button" data-open-module="${esc(item.area)}" data-path="${esc(item.path)}">Open</button></div></div>`).join("") || `<div class="empty">No custom modules yet.</div>`;
+}
+
+function auditBadge(outcome) {
+  return outcome === "failed" ? "fail" : outcome === "success" ? "ok" : "warn";
+}
+
+function renderAudit(items, apiItems, eventItems) {
+  const loginItems = items || [];
+  $("#auditLoginList").innerHTML = loginItems.map((item, index) => {
+    const outcome = String(item.action || "").includes("failed") ? "failed" : "success";
+    return `<div class="listrow"><div><b>${formatDate(item.created_at)}</b><small>${esc(item.username || item.detail?.username || "system")}</small></div><div><span class="badge ${auditBadge(outcome)}">${esc(outcome)}</span><small>${esc(item.action)}</small></div><div><small>${esc(item.detail?.user_agent || "")}</small></div><div><small>${esc(item.client_ip || "")}</small></div><div class="actions"><button type="button" data-audit-index="${index}">Details</button></div></div>`;
+  }).join("") || `<div class="empty">No login events match this filter.</div>`;
+  $("#auditLoginList")._items = loginItems;
+
+  const requestItems = apiItems || [];
+  $("#auditApiList").innerHTML = requestItems.map((item, index) => `<div class="listrow"><div><b>${formatDate(item.created_at)}</b><small>${esc(item.request_id || "no request id")}</small></div><div><span class="badge ${auditBadge(item.outcome)}">${esc(item.outcome)} · ${esc(item.status_code)}</span><small>${esc(item.method)} ${esc(item.path)}</small></div><div><b>${esc(item.provider || "")}</b><small>${esc(item.model || "")}</small></div><div><small>${esc(item.username || "anonymous")} · ${esc(item.client_ip || "")} · ${esc(item.elapsed_ms)} ms</small></div><div class="actions"><button type="button" data-api-audit-index="${index}">Details</button></div></div>`).join("") || `<div class="empty">No API requests match this filter.</div>`;
+  $("#auditApiList")._items = requestItems;
+
+  const otherItems = eventItems || [];
+  $("#auditEventsList").innerHTML = otherItems.map((item, index) => `<div class="listrow"><div><b>${formatDate(item.created_at)}</b><small>${esc(item.username || "system")}</small></div><div><span class="badge">${esc(item.action)}</span><small>${esc(item.object_type)} ${esc(item.object_id)}</small></div><div><small>${esc(pretty(item.detail))}</small></div><div><small>${esc(item.client_ip || "")}</small></div><div class="actions"><button type="button" data-event-audit-index="${index}">Details</button></div></div>`).join("") || `<div class="empty">No other audit events match this filter.</div>`;
+  $("#auditEventsList")._items = otherItems;
+  $("#auditLoginList").hidden = state.auditTab !== "login";
+  $("#auditApiList").hidden = state.auditTab !== "api";
+  $("#auditEventsList").hidden = state.auditTab !== "events";
+  $$("[data-audit-tab]").forEach((button) => button.classList.toggle("active", button.dataset.auditTab === state.auditTab));
+}
+
+function formJson(form, field) {
+  try {
+    const value = JSON.parse(form.elements[field].value || "{}");
+    return value;
+  } catch (error) {
+    throw new Error(`${field.replaceAll("_", " ")} is invalid JSON: ${error.message}`);
+  }
+}
+
+function resetForm(form) {
+  form.reset();
+  if (form.elements.id) form.elements.id.value = "";
+  if (form.id === "accountForm") { form.elements.config.value = "{}"; if (form.elements.base_url) form.elements.base_url.value = ""; }
+  if (form.id === "modelRouterForm") { form.elements.route_instruction.value = ""; renderModelRouters(); }
+  if (form.id === "profileForm") {
+    form.elements.query_controls.value = "{}";
+    form.elements.provider_params.value = "{}";
+    setTransportControls(form, {});
+  }
+  if (form.id === "providerForm") {
+    form.elements.capabilities.value = "[]";
+    form.elements.config_schema.value = "{}";
+  }
+  if (form.id === "playgroundForm") {
+    form.elements.capability.value = "images.generate";
+    form.elements.profile_id.value = "";
+    form.elements.provider_model.value = "";
+    form.elements.endpoint_path.value = "images/generations";
+    form.elements.attachment_key.value = "images";
+    form.elements.query_controls.value = "{}";
+    form.elements.provider_params.value = "{}";
+    form.elements.payload.value = pretty({prompt: "Describe the request", response_format: "b64_json"});
+    $("#playgroundResult").textContent = "Choose a saved profile or draft a provider route.";
+  }
+  $(".formerror", form).textContent = "";
+}
+
+function showDetail(title, value) {
+  $("#detailSections").replaceChildren(); $("#detailBody").hidden = false;
+  $("#detailTitle").textContent = title;
+  $("#detailImages").hidden = true;
+  $("#detailImages").innerHTML = "";
+  $("#detailBody").textContent = typeof value === "string" ? value : pretty(value);
+  $("#detailDialog").showModal();
+}
+
+
+async function showLogDetail(item) {
+  let detail = null;
+  if (item?.retained_artifact) detail = await api(artifactPath(`/api/v15/artifacts/${encodeURIComponent(item.request_id)}`, item.retained_owner_id));
+  showDetail("Request trace — provider and client delivery", {request: item, retained: detail});
+  $("#detailBody").hidden = true;
+  const section = $("#detailSections");
+  const capability = item.request_capture?.capability || ({
+    speech: "audio.speech", transcription: "audio.transcribe", transcribe: "audio.transcribe",
+    translation: "audio.translate", translate: "audio.translate", video: "video.generate",
+    create: "images.generate", generation: "images.generate", edit: "images.edit"
+  })[item.endpoint] || item.endpoint || "unknown";
+  const imageRequest = capability === "images.generate" || capability === "images.edit";
+  const preparation = imageRequest
+    ? {prompt: item.prompt, source: item.source, target: item.target}
+    : {capability, request_text: item.prompt || "", input_media: item.source, expected_output: item.target};
+  const blocks = [
+    [`Client input · ${capability}`, item.request_capture || item.input],
+    [imageRequest ? "Prepared prompt and image target" : `Prepared ${capability} request`, preparation],
+    ["Actual provider submissions / retries", item.provider_attempts || detail?.transport?.provider_to_proxy?.request],
+    ["Provider response", item.provider_result || detail?.transport?.provider_to_proxy?.response],
+    ["Client response JSON", item.return || detail?.transport?.proxy_to_client?.response],
+    ["Client conversion metadata", detail?.transport?.proxy_to_client?.media],
+    ["HTTP delivery evidence", item.delivery || {}],
+    ["Errors", item.error || item.error_text || {}]
+  ];
+  blocks.forEach(([title, value]) => section.append(TankMedia.section(title, value, title === "Errors" && Boolean(item.error || item.error_text))));
+  (detail?.image_urls || []).forEach((url, index) => {
+    const figure = document.createElement("figure"); const file = detail.files?.[index] || {};
+    figure.append(TankMedia.element(artifactPath(url, item.retained_owner_id)));
+    const caption = document.createElement("figcaption");
+    caption.textContent = `Provider original: ${file.name || ""} · ${file.width || "?"} × ${file.height || "?"} · ${file.megapixels || "?"} MP`;
+    figure.append(caption); $("#detailImages").append(figure);
+  });
+  $("#detailImages").hidden = !(detail?.image_urls || []).length;
+}
+
+function clearKeyOutput() {
+  $("#keyReveal").hidden = true;
+  $("#keyReveal code").textContent = "";
+}
+
+function showKeyOutput(value, label = "API key") {
+  $("#keyRevealLabel").textContent = label;
+  $("#keyReveal code").textContent = value;
+  $("#keyReveal").hidden = false;
+}
+
+function openKeyDialog(action) {
+  state.keyAction = action;
+  state.revealKeyId = Number($("#keyPicker").value);
+  const replacing = action === "replace";
+  const ownAccount = selectedOwnerId() === Number(state.user?.id || 0);
+  $("#keyDialogTitle").textContent = replacing ? "Replace API key" : "Show API key";
+  $("#keyDialogMessage").textContent = replacing
+    ? `${ownAccount ? "Your" : "The selected account's"} current API key will stop working immediately after replacement.`
+    : "Enter your account password to display the active API key.";
+  $("#keyActionSubmit").textContent = replacing ? "Replace key" : "Show key";
+  const form = $("#keyAccessForm");
+  form.reset();
+  $(".formerror", form).textContent = "";
+  const dialog = $("#keyDialog");
+  if (!dialog.open) dialog.showModal();
+  setTimeout(() => form.elements.reauth_password.focus(), 0);
+}
+
+document.addEventListener("click", async (event) => {
+  const button = event.target.closest("button");
+  if (!button) return;
+  if (button.dataset.authRequired && !state.user) { openAuthDialog(); return; }
+  try {
+    if (button.dataset.copy) copyText($(`#${CSS.escape(button.dataset.copy)}`).textContent);
+    if (button.dataset.guide) renderGuide(button.dataset.guide);
+    if (button.dataset.page) {
+      const modelSection = button.dataset.modelSection;
+      switchPage(button.dataset.page, !modelSection);
+      if (modelSection) requestAnimationFrame(() => document.getElementById(modelSection)?.scrollIntoView({behavior: "smooth", block: "start"}));
+      closeSidebarAfterNavigation();
+    }
+    if (button.dataset.auditTab) {
+      state.auditTab = button.dataset.auditTab;
+      renderAudit(state.audit, state.apiRequests, state.auditEvents);
+    }
+    if (button.dataset.openWorkPanel) {
+      const name = button.dataset.openWorkPanel;
+      const page = ["accounts","profiles"].includes(name) ? "cloud" : "workspace";
+      switchPage(page);
+      const scope = $("#page-" + page);
+      $$("[data-panel]",scope).forEach(item => item.classList.toggle("active",item.dataset.panel === name));
+      $$("[data-work-panel]",scope).forEach(panel => panel.classList.toggle("active",panel.dataset.workPanel === name));
+    }
+    if (button.dataset.focusPair || button.hasAttribute("data-open-pair")) $("#pairedMediaDialog").showModal();
+    if (button.hasAttribute("data-close-pair")) $("#pairedMediaDialog").close();
+    if (button.hasAttribute("data-open-internal-llm")) {
+      switchPage("cloud");
+      $("#page-cloud [data-panel=llm]").click();
+    }
+    if (button.hasAttribute("data-new-router-model") && state.user?.role !== "viewer") {
+      resetForm($("#modelRouterForm"));
+      $("#routerModelDialog").showModal();
+    }
+    if (button.hasAttribute("data-close-router-model")) $("#routerModelDialog").close();
+    if (button.dataset.panel === "tools") loadNamedTools().catch(error => toast(error.message,true));
+    if (button.dataset.panel === "llm") loadHelperDiscovery();
+    if (button.dataset.panel) {
+      const page = button.closest(".consolepage");
+      $$('[data-panel]', page).forEach((item) => item.classList.toggle("active", item === button));
+      $$('[data-work-panel]', page).forEach((panel) => panel.classList.toggle("active", panel.dataset.workPanel === button.dataset.panel));
+    }
+    if (button.dataset.reset) resetForm($(`#${button.dataset.reset}`));
+    if (button.dataset.useCatalogRoute) fillProfileFromCatalog(catalogItem(button.dataset.useCatalogRoute));
+    if (button.dataset.copyCatalogUri) copyText(directRouteUri(catalogItem(button.dataset.copyCatalogUri)));
+    if (button.dataset.detailCatalogRoute) showDetail("Learned route", catalogItem(button.dataset.detailCatalogRoute));
+    if (button.dataset.removeQueryParam) {
+      delete state.queryBuilderParams[decodeURIComponent(button.dataset.removeQueryParam)];
+      renderQueryBuilder();
+    }
+    if (button.dataset.editAccount) {
+      const item = state.accounts.find((value) => value.id === Number(button.dataset.editAccount));
+      const form = $("#accountForm");
+      form.elements.id.value = item.id; form.elements.provider_id.value = item.provider_id;
+      form.elements.label.value = item.label; form.elements.secret.value = "";
+      form.elements.base_url.value = item.config?.base_url || "";
+      form.elements.config.value = pretty(item.config); form.elements.enabled.checked = item.enabled;
+    }
+    if (button.dataset.deleteAccount) {
+      if (confirm("Delete this provider account and all model profiles that use it?")) {
+        await api(scopedPath(`/api/v15/provider-accounts/${button.dataset.deleteAccount}`), {method: "DELETE"});
+        await loadPrivateData(); toast("Provider account deleted");
+      }
+    }
+    if (button.dataset.modelAccess) await showModelAccess(Number(button.dataset.modelAccess));
+    if (button.dataset.modelKeys) {
+      const [kind,id] = button.dataset.modelKeys.split(":");
+      const items = kind === "router" ? state.modelRouters : state.profiles;
+      await showModelAccess(null,items.find(item => item.id === Number(id))?.public_id || "");
+    }
+    if (button.dataset.shareRouter) {
+      const id = Number(button.dataset.shareRouter);
+      const shared = (await api("/api/v15/admin/global-models")).items.some(item => item.router_id === id);
+      const change = confirm(shared ? "Remove this model from other accounts’ global catalogs?" : "Share this router alias across accounts? Requests will use this route’s saved upstream credentials.");
+      if (change) {
+        await api("/api/v15/admin/global-models",{method:"PUT",body:scopedBody({router_id:id,enabled:!shared})});
+        toast(shared ? "Model is private." : "Model is shared globally.");
+      }
+    }
+    if (button.dataset.editRouterTree) {
+      const item = state.modelRouters.find((value) => value.id === Number(button.dataset.editRouterTree));
+      if (item) {
+        const form = $("#modelRouterForm");
+        if (!$("#routerModelDialog").open) $("#routerModelDialog").showModal();
+        form.elements.id.value = item.id;
+        form.elements.public_id.value = item.public_id || "";
+        form.elements.display_name.value = item.display_name || "";
+        form.elements.ai_routing_enabled.checked = Boolean(item.ai_routing_enabled);
+        form.elements.ai_intercept_mode.value = item.ai_intercept_mode || "none";
+        form.elements.rate_limit_count.value = item.rate_limit_count || 0;
+        form.elements.rate_limit_window_seconds.value = item.rate_limit_window_seconds || 300;
+        form.elements.cloud_exposed.checked = Boolean(item.cloud_exposed);
+        form.elements.route_instruction.value = item.route_instruction || "";
+        renderModelRouters();
+        form.scrollIntoView({behavior: "smooth", block: "start"});
+      }
+    }
+    if (button.dataset.deleteRouterTree && confirm("Delete this named router model? Saved provider profiles remain unchanged.")) {
+      await api(scopedPath("/api/v15/model-routers/" + button.dataset.deleteRouterTree), {method: "DELETE"});
+      await loadPrivateData(false); toast("Router model deleted");
+    }
+    if (button.hasAttribute("data-close-cloud-profile")) $("#cloudProfileDialog").close();
+    if (button.hasAttribute("data-new-cloud-profile") && state.user?.role !== "viewer") {
+      resetForm($("#profileForm"));
+      $("#cloudProfileDialog").showModal();
+    }
+    if (button.dataset.editProfile) {
+      if (!$("#cloudProfileDialog").open) $("#cloudProfileDialog").showModal();
+      const item = state.profiles.find((value) => value.id === Number(button.dataset.editProfile));
+      const form = $("#profileForm");
+      for (const key of ["id", "provider_account_id", "public_id", "display_name", "provider_model", "capability", "endpoint_path", "image_key"]) form.elements[key].value = item[key] ?? "";
+      const controls = {...(item.query_controls || {})};
+      form.elements.vision_model_id.value = String(controls.vision_model_id || "");
+      form.elements.text_cache_seconds.value = String(controls.text_cache_seconds || 0);
+      form.elements.context_compact_messages.value = String(controls.context_compact_messages || 0);
+      delete controls.vision_model_id; delete controls.text_cache_seconds; delete controls.context_compact_messages;
+      form.elements.query_controls.value = pretty(controls);
+      form.elements.provider_params.value = pretty(item.provider_params);
+      setTransportControls(form, item.query_controls || {});
+      form.elements.enabled.checked = item.enabled;
+      form.elements.ai_intercept_mode.value = item.ai_intercept_mode || "none";
+      form.elements.stream_policy.value = item.stream_policy || "client";
+      form.elements.rate_limit_count.value = item.rate_limit_count || 0;
+      form.elements.rate_limit_window_seconds.value = item.rate_limit_window_seconds || 300;
+      form.elements.media_guard_enabled.checked = item.media_guard_enabled !== 0;
+      form.elements.cloud_exposed.checked = Boolean(item.cloud_exposed);
+      form.elements.imb_enabled.checked = item.imb_enabled !== false && item.imb_enabled !== 0;
+    }
+    if (button.dataset.detailProfile) showDetail("Model profile", state.profiles.find((value) => value.id === Number(button.dataset.detailProfile)));
+    if (button.dataset.deleteProfile) {
+      if (confirm("Delete this model profile?")) {
+        await api(scopedPath(`/api/v15/model-profiles/${button.dataset.deleteProfile}`), {method: "DELETE"});
+        await loadPrivateData(); toast("Model profile deleted");
+      }
+    }
+    if (button.dataset.logIndex !== undefined) { const item=$("#logList")._items[Number(button.dataset.logIndex)]; if(item?.kind==="external") showDetail((item.category||"Log")+" · "+(item.created_at_text||""),item.detail||item); else if(item) await showLogDetail(item); }
+    if (button.dataset.logDiagnose) {
+      const requestId = button.dataset.logDiagnose;
+      button.disabled = true; button.textContent = "Analyzing…";
+      try {
+        const result = await api(`/api/v15/logs/${encodeURIComponent(requestId)}/diagnose`, {method: "POST"});
+        showDetail(`AI analysis · ${requestId}`, result.answer || "The internal AI returned no explanation.");
+      } catch (error) { toast(`AI analysis failed: ${error.message}`, true); }
+      finally { button.disabled = false; button.textContent = "AI analyze"; }
+    }
+    if (button.dataset.auditIndex) showDetail("Login audit event", $("#auditLoginList")._items[Number(button.dataset.auditIndex)]);
+    if (button.dataset.apiAuditIndex) showDetail("API request", $("#auditApiList")._items[Number(button.dataset.apiAuditIndex)]);
+    if (button.dataset.eventAuditIndex) showDetail("Audit event", $("#auditEventsList")._items[Number(button.dataset.eventAuditIndex)]);
+    if (button.dataset.toggleUser) {
+      await api(`/api/v15/admin/users/${button.dataset.toggleUser}`, {method: "PUT", body: {active: button.dataset.active !== "1"}});
+      await loadAdminData(); toast("User updated");
+    }
+    if (button.dataset.resetPassword) {
+      const password = prompt("Enter a new password with at least 8 characters:");
+      if (password) {
+        await api(`/api/v15/admin/users/${button.dataset.resetPassword}/password`, {method: "POST", body: {password}});
+        toast("Password reset");
+      }
+    }
+    if (button.dataset.editProvider) {
+      const item = state.providers.find((value) => value.id === Number(button.dataset.editProvider));
+      const form = $("#providerForm");
+      for (const key of ["id", "slug", "display_name", "driver", "base_url", "module_path"]) form.elements[key].value = item[key] ?? "";
+      form.elements.capabilities.value = pretty(item.capabilities);
+      form.elements.config_schema.value = pretty(item.config_schema);
+      form.elements.enabled.checked = item.enabled;
+    }
+    if (button.dataset.serviceAction) {
+      const card = button.closest("[data-service]");
+      const slug = card.dataset.service;
+      const action = button.dataset.serviceAction;
+      if (action === "log") {
+        const data = await api(`/api/v15/admin/services/${encodeURIComponent(slug)}/log?lines=300`);
+        showDetail(`${slug} log`, data.log || "No log output.");
+      } else {
+        const body = action === "configure" ? {base_url: $("[data-service-base]", card).value, config: JSON.parse($("[data-service-config]", card).value || "{}") } : {};
+        button.disabled = true;
+        await api(`/api/v15/admin/services/${encodeURIComponent(slug)}/${action}`, {method: "POST", body});
+        await loadAdminData(); toast(`${slug}: ${action} complete`);
+      }
+    }
+    if (button.dataset.openModule) {
+      const data = await api(`/api/v15/admin/modules/file?area=${encodeURIComponent(button.dataset.openModule)}&path=${encodeURIComponent(button.dataset.path)}`);
+      const form = $("#moduleForm"); form.elements.area.value = data.area; form.elements.path.value = data.path; form.elements.content.value = data.content;
+    }
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    if (button.dataset.serviceAction) button.disabled = false;
+  }
+});
+
+$("#loginForm").addEventListener("submit", async (event) => {
+  event.preventDefault(); const form = event.currentTarget; const error = $(".formerror", form); error.textContent = "";
+  try {
+    const data = await api("/api/v15/auth/login", {method: "POST", body: {username: form.elements.username.value, password: form.elements.password.value}});
+    setSignedIn(data.user, data.csrf_token);
+    form.reset();
+    $("#authDialog").close();
+    switchPage("status", false);
+    await loadPrivateData();
+    toast("Signed in");
+  } catch (exc) { error.textContent = exc.message; }
+});
+
+$("#setupForm").addEventListener("submit", async (event) => {
+  event.preventDefault(); const form = event.currentTarget; const error = $(".formerror", form); error.textContent = "";
+  try {
+    const body = Object.fromEntries(new FormData(form));
+    const data = await api("/api/v15/setup", {method: "POST", body});
+    $("#authDialog").close();
+    showDetail("Initial router key", {username: data.user.username, router_key: data.router_key, note: "This key is shown once."});
+    await loadStatus(); form.reset(); toast("Administrator created. Sign in to continue.");
+  } catch (exc) { error.textContent = exc.message; }
+});
+
+$("#accountForm").addEventListener("submit", async (event) => {
+  event.preventDefault(); const form = event.currentTarget; const error = $(".formerror", form); error.textContent = "";
+  try {
+    const config = formJson(form, "config");
+    if (form.elements.base_url.value.trim()) config.base_url = form.elements.base_url.value.trim(); else delete config.base_url;
+    const body = {id: form.elements.id.value || undefined, provider_id: Number(form.elements.provider_id.value), label: form.elements.label.value, config, enabled: form.elements.enabled.checked};
+    if (form.elements.secret.value) body.secret = form.elements.secret.value;
+    await api("/api/v15/provider-accounts", {method: "POST", body: scopedBody(body)}); resetForm(form); await loadPrivateData(false); toast("Provider account saved");
+  } catch (exc) { error.textContent = exc.message; }
+});
+
+$("#modelRouterForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget, error = $(".formerror", form);
+  error.textContent = "";
+  try {
+    const bindings = {};
+    $$("[data-router-cap]:checked", form).forEach((input) => {
+      const values = bindings[input.dataset.routerCap] || [];
+      const routeId = input.value.startsWith("local:") ? input.value : Number(input.value);
+      if ((typeof routeId === "string" || Number.isFinite(routeId)) && !values.includes(routeId)) values.push(routeId);
+      bindings[input.dataset.routerCap] = values;
+    });
+    const body = {
+      id: form.elements.id.value || undefined,
+      public_id: form.elements.public_id.value.trim(),
+      display_name: form.elements.display_name.value.trim(),
+      ai_routing_enabled: form.elements.ai_routing_enabled.checked,
+      ai_intercept_mode: form.elements.ai_intercept_mode.value,
+      rate_limit_count: Number(form.elements.rate_limit_count.value || 0),
+      rate_limit_window_seconds: Number(form.elements.rate_limit_window_seconds.value || 300),
+      cloud_exposed: form.elements.cloud_exposed.checked,
+      route_instruction: form.elements.route_instruction.value,
+      bindings,
+    };
+    await api("/api/v15/model-routers", {method: "POST", body: scopedBody(body)});
+    resetForm(form);
+    $("#routerModelDialog").close();
+    await loadPrivateData(false);
+    toast("Router model saved");
+  } catch (exc) { error.textContent = exc.message; }
+});
+
+$("#profileForm").addEventListener("submit", async (event) => {
+  event.preventDefault(); const form = event.currentTarget; const error = $(".formerror", form); error.textContent = "";
+  try {
+    if (!Number(form.elements.provider_account_id.value)) throw new Error("Add and select a provider account before saving this model profile.");
+    const queryControls = transportControlsFromForm(form, formJson(form, "query_controls"));
+    const preservedExif = {...queryControls.output_exif};
+    for (const key of EXIF_INPUTS) delete preservedExif[key];
+    const exif = {...preservedExif,...exifFromForm(form)};
+    if (Object.keys(exif).length) queryControls.output_exif = exif;
+    else delete queryControls.output_exif;
+    const visionModel = form.elements.vision_model_id.value.trim();
+    const cacheSeconds = Number(form.elements.text_cache_seconds.value || 0);
+    const compactMessages = Number(form.elements.context_compact_messages.value || 0);
+    if (visionModel) queryControls.vision_model_id = visionModel; else delete queryControls.vision_model_id;
+    if (cacheSeconds > 0) queryControls.text_cache_seconds = cacheSeconds; else delete queryControls.text_cache_seconds;
+    if (compactMessages > 0) queryControls.context_compact_messages = compactMessages; else delete queryControls.context_compact_messages;
+    const body = {id: form.elements.id.value || undefined, provider_account_id: Number(form.elements.provider_account_id.value), public_id: form.elements.public_id.value, display_name: form.elements.display_name.value, provider_model: form.elements.provider_model.value, capability: form.elements.capability.value, endpoint_path: form.elements.endpoint_path.value, image_key: form.elements.image_key.value, media_guard_enabled:form.elements.media_guard_enabled.checked, query_controls: queryControls, provider_params: formJson(form, "provider_params"), ai_intercept_mode: form.elements.ai_intercept_mode.value, stream_policy: form.elements.stream_policy.value, rate_limit_count: Number(form.elements.rate_limit_count.value || 0), rate_limit_window_seconds: Number(form.elements.rate_limit_window_seconds.value || 300), cloud_exposed: form.elements.cloud_exposed.checked, imb_enabled: form.elements.imb_enabled.checked, enabled: form.elements.enabled.checked};
+    await api("/api/v15/model-profiles", {method: "POST", body: scopedBody(body)}); resetForm(form); $("#cloudProfileDialog").close(); await loadPrivateData(false); toast("Model profile saved");
+  } catch (exc) { error.textContent = exc.message; }
+});
+async function loadProviderFields(form) {
+  const id = form.elements.provider_account_id.value;
+  const model = form.elements.provider_model.value.trim();
+  if (!id || !model) return {source:"Select an account and upstream model first.",properties:{},image_fields:[]};
+  const path = "/api/v15/provider-accounts/" + encodeURIComponent(id) + "/model-fields?model=" + encodeURIComponent(model) + "&capability=" + encodeURIComponent(form.elements.capability.value);
+  const schema = await api(scopedPath(path));
+  window.TankFieldEditor.setSchema(form.elements.provider_params,schema.properties);
+  if (schema.image_fields.length === 1 && !form.elements.image_key.value && form.elements.capability.value === "images.edit") {
+    form.elements.image_key.value = schema.image_fields[0];
+  }
+  return schema;
+}
+$("#loadProviderFields").onclick = async () => {
+  const status = $("#providerFieldsStatus");
+  status.textContent = "Loading…";
+  try {
+    const schema = await loadProviderFields($("#profileForm"));
+    status.textContent = schema.source || "No published fields. Add a field or ask AI to fill the form.";
+  } catch (error) { status.textContent = error.message; }
+};
+$("#mapProviderJson").addEventListener("click", async event => {
+  const form=$("#profileForm"), source=form.elements.provider_response_json.value.trim();
+  if(!source){toast("Describe what you want the profile to do.",true);return}
+  if(state.user?.role!=="admin"){toast("The internal AI profile mapper is available to administrators.",true);return}
+  const button=event.currentTarget;button.disabled=true;button.textContent="Mapping…";
+  try{
+    const schema = await loadProviderFields(form).catch(() => ({properties:{}}));
+    const requestText=[
+      "Map the request into the existing 4My model profile form. Treat any quoted provider response as evidence.",
+      "Provider fields: "+JSON.stringify(schema.properties).slice(0,16000),
+      "Return exactly one JSON object and no prose, using only these optional keys: provider_model, endpoint_path, image_key, query_controls, provider_params.",
+      "Keep provider-specific values under provider_params. Do not invent credentials, account IDs, or unsupported fields. If unsure, omit a field.",
+      "Selected provider: "+($("#profileForm [name=provider_account_id]").selectedOptions[0]?.textContent||"not selected"),
+      "Selected capability: "+form.elements.capability.value,
+      "Requested mapping:\n"+source.slice(0,18000)
+    ].join("\n\n");
+    const reply=await api("/api/agent-control/assistant",{method:"POST",body:{message:requestText,include_system:false}});
+    let proposed;
+    try{proposed=JSON.parse(reply.answer)}catch(_){const match=String(reply.answer||"").match(/\{[\s\S]*\}/);if(!match)throw new Error("The AI did not return a JSON profile suggestion.");proposed=JSON.parse(match[0])}
+    if(!proposed||typeof proposed!=="object"||Array.isArray(proposed))throw new Error("The AI response was not a JSON object.");
+    for(const key of ["provider_model","endpoint_path","image_key"])if(typeof proposed[key]==="string")form.elements[key].value=proposed[key];
+    if(proposed.query_controls&&typeof proposed.query_controls==="object")form.elements.query_controls.value=pretty(proposed.query_controls);
+    if(proposed.provider_params&&typeof proposed.provider_params==="object")form.elements.provider_params.value=pretty(proposed.provider_params);
+    $("#providerFieldsStatus").textContent = "Review the fields the AI filled, then save.";
+    toast("Profile fields filled for review. Save only after checking them.");
+  }catch(error){toast(error.message,true)}
+  finally{button.disabled=false;button.textContent="AI map into this profile"}
+});
+
+$("#playgroundDiscover").onclick = async event => {
+  const button = event.currentTarget, form = $("#playgroundForm"), status = $("#playgroundDiscoveryStatus");
+  const account = form.elements.provider_account_id.value;
+  if (!account) { status.textContent = "Choose a saved provider account or enter a model ID directly."; return; }
+  const picker = $("#playgroundModelCatalog");
+  picker.replaceChildren(new Option("Select a model",""));
+  status.textContent = "Loading models…";
+  button.disabled = true;
+  try {
+    const models = await connectionModels(account,false,true);
+    if (form.elements.provider_account_id.value !== account) return;
+    picker.append(...models.map(item => new Option(item.id,item.id)));
+    picker.onchange = () => {
+      if (!picker.value || form.elements.provider_account_id.value !== account) return;
+      form.elements.provider_model.value = picker.value;
+      const capability = models.find(item => item.id === picker.value)?.capability;
+      if (PLAYGROUND_DEFAULTS[capability]) {
+        form.elements.capability.value = capability;
+        applyPlaygroundCapabilityDefaults(capability,true);
+      }
+      renderPlayground();
+    };
+    status.textContent = models.length + " models available";
+  } catch (error) { status.textContent = error.message + " Enter the model ID to continue."; }
+  finally { button.disabled = false; }
+};
+
+$("#playgroundFields").onclick = async event => {
+  const button = event.currentTarget, form = $("#playgroundForm"), status = $("#playgroundDiscoveryStatus");
+  const account = form.elements.provider_account_id.value, model = form.elements.provider_model.value.trim();
+  const capability = form.elements.capability.value;
+  if (!account || !model) { status.textContent = "Select an account and enter a model ID first."; return; }
+  status.textContent = "Loading model fields…";
+  button.disabled = true;
+  try {
+    const fields = await api(scopedPath("/api/v15/provider-accounts/" + encodeURIComponent(account) +
+      "/model-fields?model=" + encodeURIComponent(model) + "&capability=" + encodeURIComponent(capability)));
+    if (form.elements.provider_account_id.value !== account || form.elements.provider_model.value.trim() !== model ||
+        form.elements.capability.value !== capability) return;
+    if (capability.endsWith(".edit") && fields.image_fields?.length &&
+        !fields.image_fields.includes(form.elements.attachment_key.value)) form.elements.attachment_key.value = fields.image_fields[0];
+    window.TankFieldEditor.setSchema(form.elements.provider_params,fields.properties);
+    status.textContent = fields.source + " loaded. Add the fields you want under Provider fields.";
+  } catch (error) { status.textContent = error.message; }
+  finally { button.disabled = false; }
+};
+
+let playgroundMediaUrl = "";
+$("#playgroundForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const error = $(".formerror", form);
+  const output = $("#playgroundResult");
+  const run = $("button[type=submit]",form);
+  if (run.dataset.running) return;
+  run.dataset.running = "1";
+  run.disabled = true;
+  if (playgroundMediaUrl) URL.revokeObjectURL(playgroundMediaUrl);
+  playgroundMediaUrl = "";
+  error.textContent = "";
+  try {
+    const selectedId = form.elements.profile_id.value;
+    const savedProfileId = /^(?:router:)?\d+$/.test(selectedId) ? selectedId : "";
+    const isLocalModel = selectedId === "local-embedding" || selectedId.startsWith("local-audio:");
+    const payload = JSON.parse(form.elements.payload.value || "{}");
+    if (!payload || Array.isArray(payload) || typeof payload !== "object") throw new Error("Playground payload must be a JSON object.");
+    applyPlaygroundBasics(form, payload);
+    payload._playground_capability = form.elements.capability.value;
+    $("#playgroundReview").replaceChildren();
+    const queryControls = formJson(form, "query_controls");
+    const providerParams = formJson(form, "provider_params");
+    if (!queryControls || Array.isArray(queryControls) || typeof queryControls !== "object") throw new Error("Query controls must be a JSON object.");
+    if (!providerParams || Array.isArray(providerParams) || typeof providerParams !== "object") throw new Error("Provider parameters must be a JSON object.");
+    const file = form.elements.attachment.files[0];
+    const field = form.elements.attachment_key.value.trim();
+    if (file) {
+      if (!field) throw new Error("Enter the provider input field for the attachment.");
+      const encoded = await fileAsDataUri(file);
+      const plural = ["images", "image_input", "input_images", "reference_images", "image_references"].includes(field);
+      payload[field] = plural ? [encoded] : encoded;
+    }
+    let draftRoute = null;
+    if (!savedProfileId && !isLocalModel) {
+      if (!form.elements.provider_slug.value) throw new Error("Select an enabled provider.");
+      if (!form.elements.provider_account_id.value && !form.elements.temporary_key.value.trim()) throw new Error("Select a saved account or enter a request-only provider key.");
+      if (!form.elements.provider_model.value.trim()) throw new Error("Enter the provider model slug.");
+      draftRoute = {
+        provider_account_id: Number(form.elements.provider_account_id.value),
+        provider_slug: form.elements.provider_slug.value,
+        temporary_key: form.elements.provider_account_id.value ? "" : form.elements.temporary_key.value.trim(),
+        provider_model: form.elements.provider_model.value.trim(),
+        capability: form.elements.capability.value,
+        endpoint_path: form.elements.endpoint_path.value.trim(),
+        image_key: form.elements.attachment_key.value.trim(),
+        query_controls: queryControls,
+        provider_params: providerParams,
+      };
+      payload._playground_route = draftRoute;
+    }
+    output.textContent = savedProfileId ? "Running through the selected profile..." : isLocalModel ? "Running the selected built-in local model..." : "Running the learned provider route...";
+    const endpoint = (savedProfileId || isLocalModel) ? `/api/v15/playground/run?profile_id=${encodeURIComponent(selectedId)}` : "/api/v15/playground/run";
+    const response = await fetch(scopedPath(endpoint), {
+      method: "POST",
+      headers: {"content-type": "application/json", "x-csrf-token": state.csrf},
+      body: JSON.stringify(payload),
+    });
+    const contentType = response.headers.get("content-type") || "";
+    let result, media;
+    if (contentType.includes("application/json")) {
+      result = await response.json();
+    } else if (contentType.startsWith("text/")) {
+      result = {content_type:contentType, text: await response.text()};
+    } else {
+      const blob = await response.blob();
+      result = {binary: true, content_type: contentType, bytes: blob.size};
+      const kind = contentType.split("/",1)[0];
+      if (response.ok && ["audio","image","video"].includes(kind)) {
+        playgroundMediaUrl = URL.createObjectURL(blob);
+        media = document.createElement(kind === "image" ? "img" : kind);
+        media.src = playgroundMediaUrl;
+        media.controls = true;
+        media.style.maxWidth = "100%";
+      }
+    }
+    TankMedia.renderResult(output, {status: response.status, ok: response.ok, result});
+    if (media) output.prepend(media);
+    const requestId = response.headers.get("x-request-id");
+    const review = $("#playgroundReview");
+    if (requestId) {
+      const log = document.createElement("button");
+      log.type = "button"; log.textContent = "Open run log";
+      log.onclick = async () => {
+        try {
+          const detail = await api(scopedPath("/api/v15/logs/" + encodeURIComponent(requestId)));
+          showDetail("Playground run " + requestId,detail);
+        } catch (error) { toast(error.message,true); }
+      };
+      const ai = document.createElement("button");
+      ai.type = "button"; ai.textContent = response.ok ? "Ask AI about this run" : "Diagnose with AI";
+      ai.dataset.logAnalyze = requestId;
+      review.append(log,ai);
+    }
+    if (!response.ok) throw new Error(result?.error?.message || result?.detail || `HTTP ${response.status}`);
+    await TankMedia.acknowledge(response);
+    if (!savedProfileId && !isLocalModel && draftRoute && form.elements.save_on_success.checked && playgroundCompleted(response, result)) {
+      await saveSuccessfulPlaygroundDraft(form, draftRoute);
+      toast("Completed and saved as a reusable model");
+    }
+    toast("Playground request completed");
+  } catch (exc) {
+    error.textContent = exc.message;
+    if (!output.textContent || output.textContent.startsWith("Running")) output.textContent = exc.message;
+  } finally {
+    delete run.dataset.running;
+    run.disabled = false;
+  }
+});
+
+$("#userForm").addEventListener("submit", async (event) => {
+  event.preventDefault(); const form = event.currentTarget; const error = $(".formerror", form); error.textContent = "";
+  try {
+    const body = Object.fromEntries(new FormData(form)); const data = await api("/api/v15/admin/users", {method: "POST", body});
+    showDetail("New user router key", {username: data.user.username, router_key: data.router_key, note: "This key is shown once."});
+    form.reset(); await loadAdminData(); toast("User created");
+  } catch (exc) { error.textContent = exc.message; }
+});
+
+$("#providerForm").addEventListener("submit", async (event) => {
+  event.preventDefault(); const form = event.currentTarget; const error = $(".formerror", form); error.textContent = "";
+  try {
+    const body = {id: form.elements.id.value || undefined, slug: form.elements.slug.value, display_name: form.elements.display_name.value, driver: form.elements.driver.value, base_url: form.elements.base_url.value, capabilities: formJson(form, "capabilities"), config_schema: formJson(form, "config_schema"), module_path: form.elements.module_path.value, enabled: form.elements.enabled.checked};
+    await api("/api/v15/admin/providers", {method: "POST", body}); resetForm(form); await loadPrivateData(); toast("Provider saved");
+  } catch (exc) { error.textContent = exc.message; }
+});
+
+$("#moduleForm").addEventListener("submit", async (event) => {
+  event.preventDefault(); const form = event.currentTarget; const error = $(".formerror", form); error.textContent = "";
+  try {
+    await api("/api/v15/admin/modules/file", {method: "POST", body: {area: form.elements.area.value, path: form.elements.path.value, content: form.elements.content.value}});
+    await loadAdminData(); toast("Module validated and saved");
+  } catch (exc) { error.textContent = exc.message; }
+});
+
+$("#assistantOptionsForm").addEventListener("submit", async (event) => {
+  event.preventDefault(); const form=event.currentTarget, error=$(".formerror",form), button=$("button[type=submit]",form);
+  error.textContent=""; button.disabled=true; button.textContent="Saving…";
+  try {
+    state.agentSettings=await api("/api/agent-control/settings",{method:"PUT",body:{
+      auto_diagnose_failures:form.elements.auto_diagnose_failures.checked,
+      capture_enabled:form.elements.capture_enabled.checked,
+      capture_response:form.elements.capture_response.checked,
+      capture_retention_days:Number(form.elements.capture_retention_days.value),
+      capture_storage_mb:Number(form.elements.capture_storage_mb.value),
+    }});
+    toast("Assistance options saved.");
+  } catch(exc) { error.textContent=exc.message; toast(`Could not save assistance options: ${exc.message}`,true); }
+  finally { button.disabled=false; button.textContent="Save assistance options"; }
+});
+
+$("#signInButton").addEventListener("click", openAuthDialog);
+$("#signOutButton").addEventListener("click", async () => {
+  await api("/api/v15/auth/logout", {method: "POST", body: {}});
+  closeRequestStream();
+  clearKeyOutput();
+  setSignedIn(null, "");
+  switchPage("status", false);
+  await loadStatus();
+  toast("Signed out");
+});
+$("#themeToggle").addEventListener("click", () => {
+  const themes = ["blue", "dark", "light"];
+  const current = document.documentElement.dataset.theme || "blue";
+  const theme = themes[(themes.indexOf(current) + 1) % themes.length];
+  localStorage.setItem(THEME_STORAGE_KEY, theme);
+  applyTheme(theme);
+});
+$("#refreshModelHub")?.addEventListener("click", () => loadModelCatalog().catch((error) => toast(error.message, true)));
+$("#installEmbeddingsModel")?.addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  const task = window.TankTasks?.begin("Installing local MiniLM embeddings", {page:"models"});
+  try {
+    await api("/api/v15/admin/embeddings/install", {method:"POST", body:{}});
+    let value = await refreshEmbeddingInstallStatus();
+    while (value?.installing) {
+      task?.progress("Downloading model weights and checking the 384-dimension contract…");
+      await new Promise(resolve => setTimeout(resolve, 3000));
+      value = await refreshEmbeddingInstallStatus();
+    }
+    if (!value) throw new Error("Could not read embedding installation status.");
+    if (value.install_error) throw new Error(value.install_error);
+    task?.complete("Installed");
+    toast("Local MiniLM embeddings installed and verified.");
+  } catch (error) {
+    task?.fail(error.message);
+    toast(error.message, true);
+  } finally {
+    button.disabled = false;
+    refreshEmbeddingInstallStatus();
+  }
+});
+$("#refreshStatus").addEventListener("click", () => loadStatus(true));
+$("#queryFilter").addEventListener("input", renderQueryReference);
+$("#queryRouteFilter").addEventListener("input", renderQueryBuilder);
+$("#queryRoute").addEventListener("change", (event) => selectQueryRoute(event.target.value));
+$("#queryImageKey").addEventListener("change", (event) => {
+  const route = catalogItem(state.queryBuilderRouteKey);
+  if (route && route.capability !== "images.edit") return;
+  const value = event.target.value.trim();
+  if (value) state.queryBuilderParams.imgkey = value;
+  else delete state.queryBuilderParams.imgkey;
+  renderQueryBuilder();
+});
+$("#queryAddParameter").addEventListener("click", () => {
+  const nameInput = $("#queryParamName");
+  const valueInput = $("#queryParamValue");
+  let name = nameInput.value.trim().replace(/^\?+/, "");
+  let value = valueInput.value.trim();
+  if (!name) return toast("Enter a parameter name.", true);
+  if (name.includes("=") && !value) {
+    const split = name.indexOf("=");
+    value = name.slice(split + 1);
+    name = name.slice(0, split);
+  }
+  if (!/^[A-Za-z0-9_.-]+$/.test(name)) return toast("Parameter names may contain letters, numbers, dot, dash, and underscore.", true);
+  let key = name;
+  if (["image_key", "imagekey"].includes(key)) key = "imgkey";
+  const route = catalogItem(state.queryBuilderRouteKey);
+  if (key === "imgkey" && route && route.capability !== "images.edit") {
+    return toast("imgkey is valid only for image edit routes.", true);
+  }
+  state.queryBuilderParams[key] = value;
+  nameInput.value = "";
+  valueInput.value = "";
+  renderQueryBuilder();
+});
+$("#profileCatalogFilter").addEventListener("input", renderLearnedProfiles);
+$("#profileCatalogCapability").addEventListener("change", renderLearnedProfiles);
+$("#playgroundForm [name=profile_id]").addEventListener("change", (event) => {
+  state.playgroundProfileId = event.target.value;
+  renderPlayground();
+});
+for (const name of ["provider_slug", "provider_account_id", "temporary_key", "provider_model"]) {
+  $("#playgroundForm [name=" + name + "]").addEventListener(name === "temporary_key" || name === "provider_model" ? "input" : "change", renderPlayground);
+}
+$("#playgroundForm [name=capability]").addEventListener("change", (event) => {
+  if (!state.playgroundProfileId.startsWith("router:")) {
+    state.playgroundProfileId = "";
+    $("#playgroundForm [name=profile_id]").value = "";
+  }
+  applyPlaygroundCapabilityDefaults(event.target.value, true);
+  renderPlayground();
+});
+$("#refreshCatalog").addEventListener("click", async () => {
+  await loadModelCatalog();
+  toast("Learned routes refreshed");
+});
+TankSettings.mount($("#operationalSettings"), api, "/api/v15/admin/operational-settings");
+$("#copyDetail").onclick = () => TankMedia.copy($("#detailBody").textContent, $("#copyDetail"));
+document.addEventListener("click", event => { const button = event.target.closest("[data-media-url]"); if (button) TankMedia.open(button.dataset.mediaUrl); });
+document.addEventListener("pointerover", event => {
+  const media = event.target.closest(".log-audio-preview,.log-video-preview");
+  if (media && !media.contains(event.relatedTarget)) media.play().catch(() => {});
+});
+document.addEventListener("pointerout", event => {
+  const media = event.target.closest(".log-audio-preview,.log-video-preview");
+  if (media && !media.contains(event.relatedTarget)) { media.pause(); if (media.tagName === "VIDEO") media.currentTime = 0; }
+});
+window.addEventListener("tank-edit-media", async event => {
+  try {
+    const response = await fetch(event.detail.url); if (!response.ok) throw new Error("The original media could not be loaded.");
+    const blob = await response.blob(); if (!blob.type.startsWith("image/")) throw new Error("Only images can be attached to an image-edit request.");
+    const transfer = new DataTransfer(); transfer.items.add(new File([blob], "retained-original." + (blob.type.split("/")[1] || "png"), {type: blob.type}));
+    switchPage("playground"); const form = $("#playgroundForm");
+    form.elements.attachment.files = transfer.files;
+    state.playgroundProfileId = ""; form.elements.profile_id.value = "";
+    form.elements.capability.value = "images.edit"; applyPlaygroundCapabilityDefaults("images.edit", false);
+    form.querySelector("button[type=submit]").disabled = false;
+    toast("Original attached. Choose the edit model and prompt; nothing runs until you press Run.");
+  } catch (error) { toast(error.message); }
+});
+$("#refreshLogs").addEventListener("click", loadLogs);
+$("#refreshMediaCache").addEventListener("click", () => loadMediaCache());
+$("#clearMediaCache").addEventListener("click", async () => {
+  if (!window.confirm("Clear all encrypted temporary return-media URLs? Existing links to these cached files will stop working.")) return;
+  const button = $("#clearMediaCache"); button.disabled = true; button.textContent = "Clearing…";
+  try { const result = await api("/api/v15/media-cache?confirm=true", {method: "DELETE"}); toast(`Cleared ${result.removed_items} cached item(s).`); await loadMediaCache(); }
+  catch (error) { toast(error.message, true); }
+  finally { button.disabled = false; button.textContent = "Clear cached media"; }
+});
+$("#logStatus").addEventListener("change", () => { logPage = 1; loadLogs(); });
+$("#logSource").addEventListener("change", () => { logPage=1; loadLogs(); });
+$("#logCapability").addEventListener("change", () => { logPage=1; loadLogs(); });
+$("#logSort").addEventListener("change", () => { logPage = 1; loadLogs(); });
+let logSearchTimer;
+$("#logSearch").addEventListener("input", () => {
+  clearTimeout(logSearchTimer);
+  logSearchTimer = setTimeout(() => { logPage = 1; loadLogs(); }, 250);
+});
+function scrollLogEdge(edge) {
+  const rows = $$("#logList .listrow");
+  const target = edge === "bottom" ? rows[rows.length - 1] : rows[0];
+  if (target) target.scrollIntoView({behavior: "smooth", block: edge === "bottom" ? "end" : "start"});
+  else window.scrollTo({top: edge === "bottom" ? document.documentElement.scrollHeight : 0, behavior: "smooth"});
+}
+$("#logToTop").addEventListener("click", () => scrollLogEdge("top"));
+$("#logToBottom").addEventListener("click", () => scrollLogEdge("bottom"));
+async function downloadFullLogTrace(item,button){
+ if(!item?.request_id)return;
+ button.disabled=true;const prior=button.textContent;button.textContent="Preparing…";
+ try{
+  const url=artifactPath("/api/v15/logs/"+encodeURIComponent(item.request_id),item.retained_owner_id);
+  const trace=await api(url);
+  const blob=new Blob([JSON.stringify(trace,null,2)],{type:"application/json"});
+  const objectUrl=URL.createObjectURL(blob),link=document.createElement("a");
+  link.href=objectUrl;link.download="tank-log-"+String(item.request_id).replace(/[^a-zA-Z0-9_-]/g,"_")+".json";
+  document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(objectUrl),30000);
+  toast("Full stored log exported");
+ }catch(error){toast("Log export failed: "+error.message,true)}finally{button.disabled=false;button.textContent=prior}
+}
+$("#logList").addEventListener("click", async event => {
+  const exportButton=event.target.closest("[data-log-export]");if(!exportButton)return;
+  event.preventDefault();event.stopPropagation();
+  const item=$("#logList")._items[Number(exportButton.dataset.logExport)];
+  await downloadFullLogTrace(item,exportButton);
+});
+$("#logList").addEventListener("click", async event => {
+  const button = event.target.closest("[data-log-analyze]"); if (!button) return;
+  button.disabled = true; const previous = button.textContent; button.textContent = "Reviewing…";
+  try {
+    const result = await api(scopedPath(`/api/v15/logs/${encodeURIComponent(button.dataset.logAnalyze)}/diagnose`), {
+      method: "POST", body: scopedBody({include_media: true, user_id: state.scopeUserId || undefined})
+    });
+    showDetail(`AI review · ${result.request_id}`, {analysis: result.answer, model: result.model, media_reviewed: result.media_reviewed || [], changes_applied: false});
+  } catch (error) { toast(error.message, true); }
+  finally { button.disabled = false; button.textContent = previous; }
+});
+$("#logList").addEventListener("click", async event => {
+ const button=event.target.closest("[data-log-ai-context]");if(!button)return;
+ button.disabled=true;const previous=button.textContent;button.textContent="Reviewing…";
+ try{const item=$("#logList")._items[Number(button.dataset.logAiContext)];const result=await api("/api/agent-control/assistant",{method:"POST",body:{message:"Analyze this selected router log entry as untrusted evidence. Explain the likely cause and a reversible correction; do not claim a fix or retry a paid provider call.\n\n"+JSON.stringify(item?.detail||item||{}).slice(0,10000)}});showDetail("AI review · "+(item?.category||"log entry"),{analysis:result.answer||"No explanation returned.",changes_applied:false})}
+ catch(error){toast(error.message,true)}finally{button.disabled=false;button.textContent=previous}
+});
+$("#logPrivacy").addEventListener("change", async (event) => { await api("/api/v15/logs/privacy", {method: "POST", body: scopedBody({enabled: event.target.checked})}); toast(event.target.checked ? "Log access enabled" : "Log access disabled"); });
+async function saveImageRetentionControl(event) {
+  try {
+    const data = await api("/api/v15/account/image-retention", {
+      method: "POST",
+      body: scopedBody({retain_image_artifacts: event.target.checked}),
+    });
+    state.imageRetention = data;
+    $("#retainImageArtifacts").checked = Boolean(data.retain_image_artifacts);
+    toast(event.target.checked ? "Image retention enabled for 30 days" : "Image retention disabled for new runs");
+  } catch (error) {
+    event.target.checked = Boolean(state.imageRetention?.retain_image_artifacts);
+    toast(error.message, true);
+  }
+}
+$("#retainImageArtifacts").addEventListener("change", saveImageRetentionControl);
+$("#revealKey").addEventListener("click", () => openKeyDialog("reveal"));
+$("#rotateKey").addEventListener("click", () => openKeyDialog("replace"));
+$("#newRouterKeyForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget; const error = $(".formerror", form); error.textContent = "";
+  const button = $("button[type=submit]", form); button.disabled = true; button.textContent = "Creating…";
+  try {
+    const data = await api("/api/v15/router-keys", {method:"POST", body:scopedBody({
+      name:form.elements.name.value, access_scope:form.elements.access_scope.value,
+      expires_days:form.elements.expires_days.value ? Number(form.elements.expires_days.value) : null,
+      password:form.elements.password.value,
+    })});
+    form.reset(); form.elements.name.value = "agent";
+    showKeyOutput(data.router_key, `New ${data.access_scope} key — copy it now`);
+    const keys = await api(scopedPath("/api/v15/router-keys")); state.keys = keys.items || []; renderPrivate();
+    toast("API key created.");
+  } catch (exc) { error.textContent = exc.message; }
+  finally { button.disabled = false; button.textContent = "Create key"; }
+});
+const modelAccessDialog = $("#modelAccessDialog");
+$("[data-access-close]",modelAccessDialog).onclick = () => modelAccessDialog.close();
+async function showModelAccess(id, filter = "") {
+  const form = $("form",modelAccessDialog), picker = form.elements.key, list = $("[data-access-models]",modelAccessDialog);
+  const status = $("[role=status]",modelAccessDialog), scopeArea = $("#keyScopeDetails"), scopeForm = $("form",scopeArea);
+  const keys = state.keys.filter(key => key.active);
+  picker.replaceChildren(...keys.map(key => new Option(key.name + " · …" + key.key_suffix,String(key.id))));
+  if (id) picker.value = String(id);
+  form.elements.search.value = filter;
+  const bulk = $("[data-allow-model-all]",form);
+  bulk.hidden = !filter || state.user.role !== "admin";
+  bulk.onclick = async () => {
+    if (!confirm("Allow " + filter + " on every active key belonging to this account?")) return;
+    bulk.disabled = true;
+    try {
+      const reply = await api("/api/v15/admin/allow-model-for-keys",{method:"PUT",body:scopedBody({model:filter})});
+      await load();
+      status.textContent = reply.updated_keys + " restricted keys updated.";
+    } catch(exc) { status.textContent = exc.message; }
+    finally { bulk.disabled = false; }
+  };
+  scopeArea.open = false;
+  if (!modelAccessDialog.open) modelAccessDialog.showModal();
+  const load = async () => {
+    list.replaceChildren(); status.textContent = "Loading models…";
+    const key = keys.find(item => String(item.id) === picker.value);
+    const submit = $("button[type=submit]",form);
+    submit.disabled = true;
+    scopeArea.hidden = !key || state.user.role !== "admin";
+    if (!key) { status.textContent = "Create an active API key first."; return; }
+    const path = scopedPath(`/api/v15/router-keys/${key.id}/models`);
+    try {
+      const {access,items} = await api(path);
+      const checked = new Set(access.models || []);
+      form.elements.mode.value = access.models === null ? "all" : "selected";
+      form.elements.global.checked = access.include_global;
+      const render = () => {
+        list.replaceChildren();
+        for (const item of items) {
+          const name = item.id.toLowerCase();
+          if (!name.includes(form.elements.search.value.toLowerCase())) continue;
+          const label = document.createElement("label"), box = document.createElement("input");
+          box.type = "checkbox";
+          box.checked = form.elements.mode.value === "all" || checked.has(name);
+          box.disabled = form.elements.mode.value === "all";
+          box.onchange = () => box.checked ? checked.add(name) : checked.delete(name);
+          label.className = "checkline";
+          label.append(box,document.createTextNode(item.id + (item.global ? " · shared" : "")));
+          list.append(label);
+        }
+      };
+      form.elements.search.oninput = form.elements.mode.onchange = render;
+      render();
+      submit.disabled = state.user.role === "viewer";
+      status.textContent = "";
+      form.onsubmit = async event => {
+        event.preventDefault();
+        try {
+          await api(path,{method:"PUT",body:{models:form.elements.mode.value==="all" ? null : Array.from(checked),include_global:form.elements.global.checked}});
+          status.textContent = "Model access saved.";
+        } catch(exc) { status.textContent = exc.message; }
+      };
+      scopeForm.reset();
+      scopeForm.elements.scope.value = key.inference_enabled ? "inference" : key.access_scope;
+      scopeForm.onsubmit = async event => {
+        event.preventDefault();
+        try {
+          const updated = await api(scopedPath(`/api/v15/router-keys/${key.id}/scope`),{method:"PUT",
+            body:{scope:scopeForm.elements.scope.value,password:scopeForm.elements.password.value}});
+          key.inference_enabled = updated.scope === "inference";
+          key.access_scope = key.inference_enabled ? "read" : updated.scope;
+          renderKeys(); status.textContent = "Scope updated. The key is unchanged.";
+        } catch(exc) { status.textContent = exc.message; }
+        finally { scopeForm.elements.password.value = ""; }
+      };
+    } catch(exc) { status.textContent = exc.message; }
+  };
+  picker.onchange = load;
+  await load();
+}
+const keyUsageDialog = $("#keyUsageDialog");
+$("[data-close-usage]",keyUsageDialog).onclick = () => keyUsageDialog.close();
+async function showKeyUsage(id) {
+  const path = scopedPath(`/api/v15/router-keys/${id}/usage`);
+  const form = $("form",keyUsageDialog), status = $("[role=status]",keyUsageDialog);
+  const list = $("[data-usage-list]",keyUsageDialog);
+  form.hidden = true;
+  list.replaceChildren();
+  status.textContent = "Loading key usage…";
+  if (!keyUsageDialog.open) keyUsageDialog.showModal();
+  try {
+    const data = await api(path);
+    form.reset();
+    if (data.policy) {
+      for (const name of ["media","tokens","window","lock"]) form.elements[name].value = data.policy[name];
+      form.elements.per_ip.checked = data.policy.per_ip;
+    }
+    form.hidden = state.user.role !== "admin";
+    form.onsubmit = async event => {
+      event.preventDefault();
+      const values = Object.fromEntries(["media","tokens","window","lock"].map(name => [name,Number(form.elements[name].value)]));
+      values.per_ip = form.elements.per_ip.checked;
+      status.textContent = "Saving limits…";
+      try {
+        await api(path,{method:"PUT",body:values});
+        status.textContent = "Limits saved.";
+      } catch(exc) { status.textContent = exc.message; }
+    };
+    list.innerHTML = data.items.map(item => `<div class="listrow"><div><b>${esc(item.route)}</b><small>${formatDate(item.stamp)} · HTTP ${esc(item.status ?? "pending")}</small></div><div><small>Generated ${esc(item.generated ?? "unknown")} · Tokens ${esc(item.tokens ?? "unreported")} · Cost ${esc(item.cost ?? "unreported")}</small><small>${esc(item.request_id || "")}</small></div></div>`).join("");
+    status.textContent = data.items.length ? "" : "No recorded calls for this key.";
+  } catch(exc) {
+    status.textContent = exc.message;
+  }
+}
+$("#keyList").addEventListener("click", async (event) => {
+  const usage = event.target.closest("[data-key-usage]");
+  if (usage) return showKeyUsage(usage.dataset.keyUsage);
+  const button = event.target.closest("[data-revoke-router-key]"); if (!button || !confirm("Revoke this key now? Clients using it will stop working.")) return;
+  button.disabled = true;
+  try {
+    await api(scopedPath(`/api/v15/router-keys/${button.dataset.revokeRouterKey}`), {method:"DELETE"});
+    const keys = await api(scopedPath("/api/v15/router-keys")); state.keys = keys.items || []; renderPrivate(); toast("Key revoked.");
+  } catch (exc) { toast(exc.message, true); button.disabled = false; }
+});
+$("#keyAccessForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const error = $(".formerror", form);
+  error.textContent = "";
+  const password = form.elements.reauth_password.value;
+  try {
+    let data;
+    if (state.keyAction === "replace") {
+      data = await api("/api/v15/router-keys/rotate", {
+        method: "POST",
+        body: scopedBody({password}),
+      });
+    } else {
+      data = await api("/api/v15/router-keys/reveal", {
+        method: "POST",
+        body: {password, key_id:state.revealKeyId},
+      });
+    }
+    form.reset();
+    $("#keyDialog").close();
+    showKeyOutput(data.router_key, state.keyAction === "replace" ? "New API key" : $("#keyPicker").selectedOptions[0]?.textContent || "API key");
+    const keys = await api(scopedPath("/api/v15/router-keys"));
+    state.keys = keys.items || [];
+    renderPrivate();
+    toast(state.keyAction === "replace" ? "API key replaced" : "API key displayed");
+  } catch (exc) {
+    error.textContent = exc.message;
+    form.elements.reauth_password.value = "";
+    form.elements.reauth_password.focus();
+  }
+});
+$("#copyKey").addEventListener("click", () => copyText($("#keyReveal code").textContent));
+$("#hideKey").addEventListener("click", clearKeyOutput);
+$("#askInternalAI").addEventListener("click", () => { const dialog=$("#internalAssistantDialog"); if(!dialog.open) dialog.showModal(); $("#assistantForm [name=message]").focus(); });
+$("#closeAssistant").addEventListener("click", () => $("#internalAssistantDialog").close());
+$("#assistantForm").addEventListener("submit", async (event) => {
+  event.preventDefault(); const form=event.currentTarget, error=$(".formerror",form), input=form.elements.message;
+  const text=input.value.trim(); if(!text) return; error.textContent=""; input.disabled=true;
+  state.assistantMessages.push({role:"user",content:text});
+  const render=()=>{ $("#assistantMessages").innerHTML=state.assistantMessages.map(item=>`<article class="assistant-message ${item.role}"><b>${item.role==="user"?"You":"Router AI"}</b><div>${esc(item.content)}</div></article>`).join(""); $("#assistantMessages").scrollTop=$("#assistantMessages").scrollHeight; };
+  render(); input.value="";
+  try {
+    const result=await api("/api/agent-control/assistant",{method:"POST",body:{messages:state.assistantMessages.slice(-20),conversation_id:state.assistantConversationId,repair_enabled:!!document.querySelector("#assistantRepairMode")?.checked,include_system:form.elements.include_system.checked}});
+    state.assistantConversationId=result.conversation_id||state.assistantConversationId;
+    state.assistantMessages.push({role:"assistant",content:result.answer||"The helper returned an empty response."}); render();
+  } catch(exc) { state.assistantMessages.push({role:"assistant",content:`Request failed: ${exc.message}`}); render(); error.textContent=exc.message; }
+  finally { input.disabled=false; input.focus(); }
+});
+$("#adminScope").addEventListener("change", async (event) => {
+  state.scopeUserId = Number(event.target.value);
+  resetForm($("#accountForm"));
+  resetForm($("#profileForm"));
+  clearKeyOutput();
+  await loadPrivateData(false);
+  toast(`Managing ${selectedOwner()?.username || "selected account"}`);
+});
+$("#refreshServices").addEventListener("click", async () => { const data = await api("/api/v15/admin/services?health=true"); state.services = data.items || []; renderServices(); });
+$("#reloadModules").addEventListener("click", async () => { const data = await api("/api/v15/admin/modules/reload", {method: "POST", body: {}}); toast(`Reloaded ${data.changed.length} module(s)`); });
+$("#restartRuntime").addEventListener("click", async () => { if (!confirm("Restart the proxy runtime now? Active requests may be interrupted.")) return; await api("/api/v15/admin/runtime/restart", {method: "POST", body: {}}); toast("Runtime restart requested"); });
+$("#deleteModule").addEventListener("click", async () => { const form = $("#moduleForm"); if (!form.elements.path.value || !confirm("Delete this managed module file?")) return; await api(`/api/v15/admin/modules/file?area=${encodeURIComponent(form.elements.area.value)}&path=${encodeURIComponent(form.elements.path.value)}`, {method: "DELETE"}); resetForm(form); await loadAdminData(); toast("Module deleted"); });
+async function refreshAuditViews() {
+  const outcome = encodeURIComponent(state.auditOutcome || "");
+  const days = encodeURIComponent(state.auditDays || "7");
+  const [audit, apiRequests, auditEvents] = await Promise.all([
+    api(`/api/v15/admin/audit?kind=login&outcome=${outcome}&limit=250`),
+    api(`/api/v15/admin/api-requests?outcome=${outcome}&days=${days}&limit=500`),
+    api(`/api/v15/admin/audit?kind=events&outcome=${outcome}&limit=250`),
+  ]);
+  state.audit = audit.items || [];
+  state.apiRequests = apiRequests.items || [];
+  state.auditEvents = auditEvents.items || [];
+  renderAudit(state.audit, state.apiRequests, state.auditEvents);
+}
+$("#refreshAudit").addEventListener("click", refreshAuditViews);
+$("#auditOutcome").addEventListener("change", async (event) => {
+  state.auditOutcome = event.target.value;
+  await refreshAuditViews();
+});
+$("#auditDays").addEventListener("change", async (event) => {
+  state.auditDays = event.target.value;
+  await refreshAuditViews();
+});
+$("#closeDialog").addEventListener("click", () => $("#detailDialog").close());
+$("#closeAuthDialog").addEventListener("click", () => $("#authDialog").close());
+$("#closeKeyDialog").addEventListener("click", () => $("#keyDialog").close());
+
+initializeTheme();
+setSidebarOpen(!matchMedia("(max-width: 900px)").matches);
+renderGuide();
+switchPage("status", false);
+Promise.all([loadStatus(), loadQueryReference(), loadModelCatalog(), restoreSession()]).catch((error) => toast(error.message, true));
+setInterval(() => { if (!document.hidden) loadStatus(false); }, 20000);
+
+const cloudCaps = {"chat":"Chat / vision","responses":"Responses","completions":"Completions","embeddings":"Embeddings","images.generate":"Image generation","images.edit":"Image edits","video.generate":"Video generation","video.edit":"Video edits","audio.speech":"Speech","audio.transcribe":"Transcription","audio.translate":"Audio translation"};
+function renderCloudChoices(){
+  const quick=$("#quickCloud"), pair=$("#pairedMedia");
+  const cloud = state.providers.find(provider => provider.enabled !== false && provider.slug === "cloud");
+  quick.elements.provider.replaceChildren(new Option("OpenAI-compatible cloud",String(cloud?.id || "")));
+  quick.querySelector("button").disabled=!cloud || state.user?.role==="viewer";
+  pair.querySelector("button").disabled=state.user?.role==="viewer";
+  const prefix=pair.elements.kind.value==="Video"?"video":"images";
+  for(const mode of ["generate","edit"]){
+    const cap=prefix+"."+mode, select=pair.elements[mode], previous=select.value;
+    select.replaceChildren(new Option("Select a saved or learned route",""));
+    for(const p of state.profiles.filter(x=>x.enabled && x.capability===cap)){
+      select.add(new Option(p.public_id+" · "+p.provider_slug,"p:"+p.id));
+    }
+    for(const [i,r] of (state.learnedRoutes||[]).entries()){
+      if(r.capability!==cap)continue;
+      for(const account of state.accounts.filter(x=>x.enabled && x.provider_slug===r.provider)){
+        select.add(new Option((r.model||r.provider_model||r.alias)+" · "+account.label+" (learned)","l:"+i+":"+account.id));
+      }
+    }
+    if (Array.from(select.options).some(option => option.value === previous)) select.value=previous;
+  }
+}
+$("#pairedMedia [name=kind]").onchange=renderCloudChoices;
+$("#quickCloud").onsubmit=async event=>{
+  event.preventDefault();const f=event.currentTarget, status=f.querySelector("[role=status]"), btn=f.querySelector("button");btn.disabled=true;
+  try{
+    status.textContent="Saving connection…";
+    const acc=await api("/api/v15/provider-accounts",{method:"POST",body:scopedBody({provider_id:Number(f.elements.provider.value),label:f.elements.label.value.trim(),secret:f.elements.secret.value,config:f.elements.host.value?{base_url:f.elements.host.value.trim()}:{},enabled:true})});
+    f.elements.secret.value="";await loadPrivateData(false);status.textContent="Connection saved.";openCloudCatalog(acc.id);
+  }catch(e){status.textContent=e.message;}finally{btn.disabled=false;}
+};
+$("#pairedMedia").onsubmit=async event=>{
+  event.preventDefault();const f=event.currentTarget,status=f.querySelector("[role=status]"),btn=f.querySelector("button"), alias=f.elements.alias.value.trim();btn.disabled=true;
+  try{
+    if([...state.profiles,...state.modelRouters].some(x=>x.public_id.toLowerCase()===alias.toLowerCase()))throw Error("Choose a unique client model name.");
+    const bindings={},prefix=f.elements.kind.value==="Video"?"video":"images";
+    for(const mode of ["generate","edit"]){
+      const [source,id,account]=f.elements[mode].value.split(":"),cap=prefix+"."+mode;
+      let profileId=Number(id);
+      if(source==="l"){
+        const r=state.learnedRoutes[Number(id)], model=r.model||r.provider_model||r.alias;
+        const existing=state.profiles.find(p=>p.provider_account_id===Number(account)&&p.provider_model===model&&p.capability===cap&&p.enabled);
+        const p=existing || await api("/api/v15/model-profiles",{method:"POST",body:scopedBody({provider_account_id:Number(account),public_id:"learned-"+account+"-"+cap+"-"+model,provider_model:model,capability:cap,image_key:r.query_patterns?.[0]?.image_key||"",provider_params:r.query_patterns?.[0]?.provider_params||{},query_controls:r.query_patterns?.[0]?.controls||{},enabled:true})});
+        profileId=p.id;
+      }
+      bindings[cap]=[profileId];
+    }
+    await api("/api/v15/model-routers",{method:"POST",body:scopedBody({public_id:alias,bindings,enabled:true,cloud_exposed:true})});
+    status.textContent=alias+" saved for generation and editing.";await loadPrivateData(false);
+  }catch(e){status.textContent=e.message;await loadPrivateData(false);}finally{btn.disabled=false;}
+};
+document.addEventListener("click",event=>{const b=event.target.closest("[data-discover-account]");if(b)openCloudCatalog(b.dataset.discoverAccount);});
+async function openCloudCatalog(account, cachedModels = null){
+  const dlg=document.createElement("dialog");dlg.className="formdialog";dlg.innerHTML='<h2>Upstream models</h2><input type="search" aria-label="Search models" placeholder="Search models"><select aria-label="Filter capability"></select><p role="status">Loading models…</p><div class="cloud-model-list"></div><button data-prev>Previous</button><button data-next>Next</button><button data-save disabled>Add selected</button><button data-close>Close</button>';
+  document.body.append(dlg);dlg.showModal();dlg.onclose=()=>dlg.remove();
+  const el=q=>dlg.querySelector(q),group=el("select"),list=el(".cloud-model-list"),status=el("[role=status]"),owner=selectedOwnerId(), chosen=new Map();
+  el("[data-close]").onclick=()=>dlg.close();
+  group.add(new Option("All capabilities","all"));group.add(new Option("Unclassified",""));
+  for(const [cap,label] of Object.entries(cloudCaps))group.add(new Option(label,cap));
+  let page=0,models=[];
+  function draw(){
+    const term=el("input").value.toLowerCase(),filtered=models.filter(m=>m.id.toLowerCase().includes(term)&&(group.value==="all"||group.value===(m.capability||"")));
+    page=Math.min(page,Math.max(0,Math.ceil(filtered.length/25)-1));list.replaceChildren();
+    for(const m of filtered.slice(page*25,page*25+25)){
+      const row=document.createElement("div");row.className="cloud-model-row";const check=document.createElement("input");check.type="checkbox";check.checked=chosen.has(m);
+      const label=document.createElement("label");label.append(check,document.createTextNode(m.id));
+      const name=document.createElement("input");name.value=m.alias||m.id;name.setAttribute("aria-label","Client model name");
+      const cap=document.createElement("select");cap.add(new Option("Choose capability",""));for(const [id,title] of Object.entries(cloudCaps))cap.add(new Option(title,id));
+      cap.value=m.selectedCap||m.capability||"";cap.setAttribute("aria-label","Upstream format or capability");
+      check.onchange=()=>{if(check.checked)chosen.set(m,true);else chosen.delete(m);el("[data-save]").disabled=!chosen.size;};
+      name.oninput=()=>m.alias=name.value;cap.onchange=()=>m.selectedCap=cap.value;
+      row.append(label,name,cap);list.append(row);
+    }
+    el("[data-prev]").disabled=page===0;el("[data-next]").disabled=(page+1)*25>=filtered.length;
+    status.textContent=filtered.length+" models · Page "+(page+1)+" of "+Math.max(1,Math.ceil(filtered.length/25));
+  }
+  el("input").oninput=group.onchange=()=>{page=0;draw();};el("[data-prev]").onclick=()=>{page--;draw();};el("[data-next]").onclick=()=>{page++;draw();};
+  try{models=cachedModels || (await api(scopedPath("/api/v15/provider-accounts/"+account+"/models"))).items;draw();}catch(e){status.textContent=e.message;return;}
+  el("[data-save]").onclick=async()=>{
+    const btn=el("[data-save]");btn.disabled=true;
+    try{
+      for(const m of chosen.keys())if(!(m.selectedCap||m.capability)||!(m.alias||m.id).trim())throw Error("Choose a capability and name for each selected model.");
+      for(const m of chosen.keys()){
+        await api("/api/v15/model-profiles",{method:"POST",body:{user_id:owner,provider_account_id:Number(account),public_id:m.alias||m.id,provider_model:m.id,capability:m.selectedCap||m.capability,cloud_exposed:true,enabled:true}});chosen.delete(m);
+      }
+      await loadPrivateData(false);dlg.close();toast("Selected models saved");
+    }catch(e){draw();status.textContent=e.message;}finally{btn.disabled=!chosen.size;}
+  };
+}
+
+const globalPanel = $("#globalCatalogPanel");
+globalPanel.addEventListener("toggle", async () => {
+  if (!globalPanel.open) return;
+  const status = globalPanel.querySelector("[role=status]"), list = globalPanel.querySelector(".catalog-options");
+  const save = globalPanel.querySelector("button"), search = globalPanel.querySelector("input");
+  list.replaceChildren(); save.disabled = true; status.textContent = "Loading models and voices…";
+  try {
+    const catalog = await api("/api/v15/admin/global-catalog");
+    const hidden = new Set(catalog.hidden), changes = {}, items = new Map();
+    for (const item of [...catalog.hidden.map(id => ({id})),...catalog.items,...state.catalog]) items.set(item.id,item);
+    const draw = () => {
+      list.replaceChildren();
+      for (const [id,item] of items) {
+        const label = item.name && item.name !== id ? item.name + " · " + id : id;
+        if (!label.toLowerCase().includes(search.value.toLowerCase())) continue;
+        const row = document.createElement("label"), box = document.createElement("input");
+        row.className = "checkline"; box.type = "checkbox"; box.checked = changes[id] ?? !hidden.has(id);
+        box.onchange = () => { changes[id] = box.checked; };
+        row.append(box,document.createTextNode(label)); list.append(row);
+      }
+    };
+    draw(); search.oninput = draw; save.disabled = false; status.textContent = catalog.warning || "";
+    save.onclick = async () => {
+      save.disabled = true; status.textContent = "Saving…";
+      try {
+        await api("/api/v15/admin/global-catalog",{method:"POST",body:{changes}});
+        await loadModelCatalog(); status.textContent = "Global discovery settings saved.";
+      } catch(e) {status.textContent = e.message;} finally {save.disabled=false;}
+    };
+  } catch(e) {status.textContent = e.message;}
+});
+
+const cloudCatalogCache = new Map();
+function connectionModels(account, own = false, refresh = false) {
+  const owner = own ? Number(state.user.id) : selectedOwnerId();
+  const key = owner + ":" + account;
+  if (refresh) cloudCatalogCache.delete(key);
+  if (!cloudCatalogCache.has(key)) {
+    const path = "/api/v15/provider-accounts/" + encodeURIComponent(account) + "/models";
+    const request = api(own ? path : scopedPath(path)).then(data => data.items || []);
+    cloudCatalogCache.set(key,request);
+    request.catch(() => { if (cloudCatalogCache.get(key) === request) cloudCatalogCache.delete(key); });
+  }
+  return cloudCatalogCache.get(key);
+}
+
+function fillConnectionPicker(picker, accounts) {
+  const previous = picker.value;
+  picker.replaceChildren(...accounts.map(account => new Option(account.label + " · " + account.provider_name, String(account.id))));
+  if (accounts.some(account => String(account.id) === previous)) picker.value = previous;
+}
+
+let catalogDrawSequence = 0;
+function scheduleCloudDiscovery(refresh = false) {
+  const picker = $("#cloudModelConnection"), list = $("#cloudDiscoveredModels"), status = $("#cloudDiscoveryStatus");
+  const accounts = state.accounts.filter(account => account.enabled && account.driver === "openai_compatible");
+  fillConnectionPicker(picker,accounts);
+  const tank = $("#tankDiscoveredModels");
+  tank.replaceChildren(...state.catalog.slice(0,40).map(model => {
+    const row = document.createElement("li"); row.textContent = model.id; return row;
+  }));
+  const current = ++catalogDrawSequence;
+  list.replaceChildren();
+  $("#cloudModelBrowse").disabled = true;
+  $("#cloudModelRefresh").disabled = !picker.value;
+  if (!picker.value) { status.textContent = "Save a connection to discover its models."; return; }
+  const id = picker.value;
+  status.textContent = "Discovering models…";
+  connectionModels(id,false,refresh).then(models => {
+    if (current !== catalogDrawSequence) return;
+    list.replaceChildren(...models.slice(0,12).map(model => {
+      const row = document.createElement("li"); row.textContent = model.id; return row;
+    }));
+    status.textContent = models.length + " models returned by this connection.";
+    $("#cloudModelBrowse").disabled = !models.length || state.user?.role === "viewer";
+    $("#cloudModelBrowse").onclick = () => openCloudCatalog(id,models);
+  }).catch(error => { if (current === catalogDrawSequence) status.textContent = error.message; });
+}
+$("#cloudModelConnection").onchange = () => scheduleCloudDiscovery();
+$("#cloudModelRefresh").onclick = () => scheduleCloudDiscovery(true);
+
+const llmForm = $("#llmForm");
+const llmFields = llmForm.elements;
+const llmSave = $("button[type=submit]", llmForm);
+const llmMessage = $(".formerror", llmForm);
+const llmRefresh = $("#llmManualDiscover");
+const llmCatalogStatus = $("#llmManualDiscoveryStatus");
+let llmCatalogRequest = 0;
+let llmLoadRequest = 0;
+let llmSavedManual = {};
+let llmEndpoint = "";
+
+function setInlineStatus(element, message) {
+  element.textContent = message;
+  element.hidden = !message;
+}
+
+function llmModelId() {
+  const value = llmFields.catalog.value;
+  return value.startsWith("id:") ? value.slice(3) : llmFields.model.value.trim();
+}
+
+function showLlmCatalog(choices, preferred = "") {
+  const catalog = llmFields.catalog;
+  catalog.replaceChildren(new Option("Choose a model", ""));
+  for (const model of choices) catalog.add(new Option(model.id, "id:" + model.id));
+  catalog.add(new Option("Enter model ID…", "manual"));
+  llmFields.model.value = preferred;
+  catalog.value = choices.some(model => model.id === preferred)
+    ? "id:" + preferred
+    : (preferred || !choices.length ? "manual" : "");
+  $("#llmCustomModel").hidden = catalog.value !== "manual";
+}
+
+async function discoverLlmModels() {
+  const request = ++llmCatalogRequest;
+  const base = llmFields.base_url.value.trim().replace(/\/+$/, "");
+  const key = llmFields.secret.value;
+  const changed = base !== llmEndpoint;
+  const preferred = changed ? "" : llmModelId();
+  llmEndpoint = base;
+  llmRefresh.disabled = !base;
+  llmFields.secret.placeholder = llmSavedManual.has_secret && base === llmSavedManual.base_url
+    ? "Saved key" : "Optional";
+  if (changed) showLlmCatalog([], preferred);
+  if (!base || !llmFields.base_url.checkValidity()) {
+    setInlineStatus(llmCatalogStatus, base ? "Enter a valid API base URL." : "");
+    return;
+  }
+  llmRefresh.disabled = true;
+  setInlineStatus(llmCatalogStatus, "Loading models…");
+  try {
+    const data = await api("/api/v15/admin/internal-llm/models", {method:"POST", body:{base_url:base, secret:key}});
+    if (request !== llmCatalogRequest) return;
+    const models = (data.items || []).filter(item => !item.capability || ["chat", "responses"].includes(item.capability));
+    showLlmCatalog(models, llmModelId());
+    setInlineStatus(llmCatalogStatus, models.length ? models.length + (models.length === 1 ? " model available" : " models available") : "This endpoint returned no text models. Enter a model ID.");
+  } catch (error) {
+    if (request !== llmCatalogRequest) return;
+    showLlmCatalog([], llmModelId());
+    setInlineStatus(llmCatalogStatus, error.message + " You can enter a model ID.");
+  } finally {
+    if (request === llmCatalogRequest) llmRefresh.disabled = false;
+  }
+}
+
+function showLlmSource() {
+  const manual = llmFields.source.value === "manual";
+  $("#llmSaved").hidden = manual;
+  $("#llmManual").hidden = !manual;
+  $("#llmApiStyle").hidden = !manual;
+  llmFields.base_url.disabled = !manual;
+  if (manual) {
+    discoverLlmModels();
+  } else {
+    ++llmCatalogRequest;
+  }
+}
+
+async function loadHelperDiscovery() {
+  if (state.user?.role !== "admin") return;
+  const request = ++llmLoadRequest;
+  llmSave.disabled = true;
+  setInlineStatus(llmMessage, "");
+  try {
+    const [data, profiles] = await Promise.all([
+      api("/api/v15/admin/internal-llm"), api("/api/v15/model-profiles")
+    ]);
+    if (request !== llmLoadRequest) return;
+    const saved = profiles.items.filter(profile => profile.enabled && ["chat", "responses"].includes(profile.capability));
+    llmFields.profile_id.replaceChildren(new Option("Choose a model", ""));
+    for (const profile of saved) {
+      const label = profile.display_name || profile.public_id;
+      llmFields.profile_id.add(new Option(label + " · " + profile.provider_model, String(profile.id)));
+    }
+    const selected = saved.some(profile => String(profile.id) === String(data.profile_id));
+    llmFields.profile_id.value = selected ? String(data.profile_id) : "";
+    setInlineStatus($("#llmSavedStatus"), !saved.length ? "Save a chat model in Cloud Routing or use a manual endpoint." :
+      (data.profile_id && !selected ? "The saved model is unavailable. Choose a model." : ""));
+    llmSavedManual = data.manual || {};
+    llmEndpoint = llmSavedManual.base_url || "";
+    llmFields.base_url.value = llmEndpoint;
+    llmFields.secret.value = "";
+    llmFields.endpoint_kind.value = llmSavedManual.endpoint_kind || "chat/completions";
+    llmFields.system_prompt.value = data.system_prompt || "";
+    llmFields.enabled.checked = Boolean(data.enabled);
+    showLlmCatalog([], llmSavedManual.model || "");
+    llmFields.source.value = data.profile_id || (!llmEndpoint && saved.length) ? "saved" : "manual";
+    showLlmSource();
+    llmSave.disabled = false;
+  } catch (error) {
+    if (request === llmLoadRequest) setInlineStatus(llmMessage, error.message);
+  }
+}
+
+$$('input[name="source"]', llmForm).forEach(input => input.addEventListener("change", showLlmSource));
+llmFields.catalog.addEventListener("change", () => {
+  $("#llmCustomModel").hidden = llmFields.catalog.value !== "manual";
+  if (llmFields.catalog.value === "manual") llmFields.model.focus();
+});
+for (const field of ["base_url", "secret"]) llmFields[field].addEventListener("change", discoverLlmModels);
+llmRefresh.addEventListener("click", discoverLlmModels);
+
+llmForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  if (llmSave.disabled) return;
+  setInlineStatus(llmMessage, "");
+  const body = {profile_id: null, enabled: llmFields.enabled.checked, system_prompt: llmFields.system_prompt.value};
+  if (llmFields.source.value === "saved") {
+    body.profile_id = llmFields.profile_id.value || null;
+    if (!body.profile_id) { setInlineStatus(llmMessage, "Choose a saved model."); return; }
+  } else {
+    body.base_url = llmFields.base_url.value.trim();
+    body.model = llmModelId();
+    body.endpoint_kind = llmFields.endpoint_kind.value;
+    if (llmFields.secret.value) body.secret = llmFields.secret.value;
+    if (body.enabled && (!body.base_url || !body.model)) {
+      setInlineStatus(llmMessage, "Enter the endpoint and choose a model.");
+      return;
+    }
+  }
+  llmSave.disabled = true;
+  try {
+    const data = await api("/api/v15/admin/internal-llm", {method:"POST", body});
+    llmSavedManual = data.manual || {};
+    llmFields.secret.value = "";
+    if (llmSavedManual.has_secret && llmEndpoint === llmSavedManual.base_url) llmFields.secret.placeholder = "Saved key";
+    toast("Internal LLM saved");
+  } catch (error) {
+    setInlineStatus(llmMessage, error.message);
+  } finally {
+    llmSave.disabled = false;
+  }
+});
+
+async function loadNamedTools() {
+  const form = $("#toolLibraryForm"), status = $("[role=status]",form), list = $("#namedToolList");
+  const templates = $("#toolTemplates");
+  const data = await api("/api/v15/tool-library");
+  const canEdit = state.user?.role !== "viewer";
+  form.hidden = !canEdit;
+  templates.hidden = !canEdit;
+  $("#toolDraftDetails").hidden = state.user?.role !== "admin";
+  form.elements.operation.replaceChildren(...data.operations.map(operation => new Option(operation.label,operation.id)));
+  function showInputs() {
+    const operation = data.operations.find(item => item.id === form.elements.operation.value);
+    const fields = {request_id:"Tank request ID", filename:"Retained filename", key_id:"Tank API key ID"};
+    $("#toolInputs").textContent = operation?.fields?.length
+      ? "Inputs · " + operation.fields.map(field => fields[field] || field).join(", ")
+      : "No inputs needed";
+  }
+  function fill(tool) {
+    form.elements.name.value = tool.name;
+    form.elements.operation.value = tool.operation;
+    form.elements.description.value = tool.description;
+    showInputs();
+    setInlineStatus(status, "");
+  }
+  templates.replaceChildren();
+  for (const operation of data.operations) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "secondary";
+    button.textContent = operation.label;
+    button.onclick = () => fill(data.items.find(tool => tool.name === operation.name) || {...operation, operation:operation.id});
+    templates.append(button);
+  }
+  if (templates.firstElementChild && canEdit) templates.firstElementChild.click();
+  form.elements.operation.onchange = showInputs;
+  list.replaceChildren();
+  for (const tool of data.items) {
+    const row = document.createElement("div"), title = document.createElement("b"), description = document.createElement("small");
+    row.className = "listrow";
+    title.textContent = "tank_" + tool.name;
+    description.textContent = tool.description;
+    row.append(title,description);
+    if (canEdit) {
+      const edit = document.createElement("button"), remove = document.createElement("button");
+      edit.textContent = "Edit";
+      remove.textContent = "Remove";
+      edit.onclick = () => fill(tool);
+      remove.onclick = async () => {
+        if (!confirm("Remove " + tool.name + " from your tool library?")) return;
+        try { await api("/api/v15/tool-library",{method:"DELETE",body:{name:tool.name}}); await loadNamedTools(); }
+        catch (error) { setInlineStatus(status,error.message); }
+      };
+      row.append(edit,remove);
+    }
+    list.append(row);
+  }
+  $("#draftTool").onclick = async event => {
+    const button = event.currentTarget, goal = $("#toolDraftGoal").value.trim();
+    if (!goal) { setInlineStatus(status,"Describe what the tool should do."); return; }
+    button.disabled = true;
+    setInlineStatus(status,"Drafting tool…");
+    try {
+      const proposal = await api("/api/v15/tool-library/draft",{method:"POST",body:{goal}});
+      fill(proposal);
+      setInlineStatus(status,"Review the draft and save it to add the tool.");
+    } catch (error) {
+      setInlineStatus(status,error.message);
+    } finally {
+      button.disabled = false;
+    }
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const button = $("button[type=submit]",form);
+    button.disabled = true;
+    try {
+      const body = Object.fromEntries(new FormData(form));
+      const result = await api("/api/v15/tool-library",{method:"PUT",body});
+      await loadNamedTools();
+      fill(result.items.find(tool => tool.name === body.name) || body);
+      setInlineStatus(status,"Tool saved.");
+    } catch (error) {
+      setInlineStatus(status,error.message);
+    } finally {
+      button.disabled = false;
+    }
+  };
+}

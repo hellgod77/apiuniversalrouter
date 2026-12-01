@@ -1,0 +1,17 @@
+.audio-panel .audio-tabs{display:flex;flex-wrap:wrap;gap:.4rem;margin:1rem 0;border-bottom:1px solid var(--border,#3b4642);padding-bottom:.7rem}
+.audio-panel .audio-tabs button[aria-selected=true]{border-color:#48be99;box-shadow:inset 0 -2px #48be99}
+.audio-panel [hidden]{display:none!important}
+.audio-panel .audio-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:.8rem;margin:1rem 0}
+.audio-panel .audio-card{display:flex;flex-direction:column;gap:.55rem;padding:1rem;border:1px solid var(--border,#3b4642);border-radius:9px;min-width:0}
+.audio-panel .audio-card strong{font-size:1rem}.audio-panel .audio-card span,.audio-panel .audio-card small{font-size:.85rem;opacity:.85}
+.audio-panel code{overflow-wrap:anywhere;white-space:normal;font-size:.83rem}.audio-panel audio{width:100%;max-width:100%}
+.audio-panel .inline-actions{display:flex;flex-wrap:wrap;gap:.5rem;margin:.5rem 0}.audio-panel details{margin:1rem 0;padding:.8rem;border:1px solid var(--border,#3b4642);border-radius:8px}
+.audio-panel summary{cursor:pointer}.audio-panel label{display:grid;gap:.4rem;min-width:0}.audio-panel .form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.85rem;align-items:start;margin:1rem 0}.audio-panel .form-grid .wide{grid-column:1/-1}.audio-panel .form-grid input:not([type=checkbox]),.audio-panel .form-grid select,.audio-panel .form-grid textarea{width:100%;min-width:0}.audio-panel .form-grid button{justify-self:start}.audio-panel [data-audio=status]{white-space:pre-wrap;overflow-wrap:anywhere}
+@media(max-width:600px){.audio-panel .form-grid{grid-template-columns:1fr}.audio-panel .audio-tabs button{flex:1 0 40%}.audio-panel .section-heading h1{font-size:1.45rem}}
+
+.audio-panel .audio-section-head{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap}.audio-panel .audio-section-head h1{margin:.15rem 0}.audio-panel .audio-section-head button{flex:0 0 auto}
+[data-audio-panel="settings"] .audio-backend-form {display:grid;grid-template-columns:1fr 1fr;gap:10px;align-items:end}
+.audio-backend-form>strong {grid-column:1/-1}
+.audio-backend-form label {display:grid;gap:5px}
+.audio-backend-form button {grid-column:1/-1;justify-self:start}
+@media(max-width:600px) {.audio-backend-form {grid-template-columns:1fr!important}.audio-backend-form>* {grid-column:1!important}.audio-backend-form button {width:100%}}
