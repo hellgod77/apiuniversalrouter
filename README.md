@@ -1,10 +1,56 @@
-## Audio controls (r5.20)
+# 4My Model Router | Docker test 15.6.3-r5.20.26
 
-Open Local inference → Audio engines. The top Enable all built-in speech and transcription switch controls all five engines. A disabled engine remains listed; installation state is not treated as enabled state. Speech/transcription previews start with the saved defaults. Model weights may download on first use. Installed engine packages and loaded models are different states. Edge uses Microsoft's online speech service; Whisper, Moonshine and Pocket use the machine's local CPU/runtime. Installation progress and log tails appear in the task indicator. LocalAI startup is a compact checkbox beside its label; it reports the actual systemd startup setting.
+[Portainer import, private Git builds and startup files](RELEASE-15.6.3-r5.20.26.md)
+
+For a local test with Docker Compose v2.24+, copy `.env.example` to `.env` and set `TANK_ADMIN_PASSWORD`. Run `docker compose up --build -d --wait` or double-click `Start-Router.cmd` on Windows. Open http://127.0.0.1:18766 and log in as admin. Keep the data volume for future starts.
+
+4My Model Router | Linux releases
+
+15 is the current production line. 17 is a separate LocalAI beta. Use a different server for testing the beta. Never point both services at the same data or runtime directories.
+
+Fresh install on Debian or a dnf-based host with systemd
+curl -fsSL https://dav.tech-star.io/AI/mdlrtr/instal.sh | sudo bash -s -- 15
+curl -fsSL https://dav.tech-star.io/AI/mdlrtr/instal.sh | sudo bash -s -- 17
+
+You may also download install.sh, check its SHA256 against a trusted copy, and run sudo bash install.sh 17 --port 8767. Ports default to 8766 for 15 and 8767 for 17. A fresh install requires a free port. Keep the port private until the administrator is set up. A direct ZIP install uses the install.sh inside the ZIP with --archive FILE. The ZIP does not bundle Python wheels, LocalAI binaries, models or account data.
+
+Updates
+Use the active service's virtual environment and code directory. Run .venv/bin/python update.py --check to list files. Use --stage from a writable directory to produce a verified ZIP without switching. --apply is an explicit root action for a newer signed release of the same channel. It stages a sibling directory and switches the systemd working directory only after checking hashes and dependencies. If health fails, the previous unit configuration is restored. Database changes still need separate backups. Do not delete any referenced virtual environment. For an older or custom service specify --service NAME (without .service) and --port NUMBER. The Trixie service is 4my-model-router-v15.6.3 and uses a shared venv. Never update the running folder in place.
+
+Mirror migration
+Copy this directory unchanged including objects, v15 and v17. IIS must return .sh and .txt verbatim over HTTPS without login, rewriting, content injection or redirects to a login page. Browsing can be disabled. Do not cache v15/current.txt, v17/current.txt or the bootstrap scripts. Objects are immutable. Change the origin in /etc/4my-router/v15.json or v17.json, or supply --origin https://new-host/AI/mdlrtr on install, check or apply. For a fresh mirror with no edits, use curl -fsSL https://new-host/AI/mdlrtr/instal.sh | sudo bash -s -- 15 --origin https://new-host/AI/mdlrtr
+The bootstrap is trusted on first download. Verify it separately when moving hosts. Thereafter the installed public key authenticates signed inventories. Never place the signing key or any API credentials on the mirror.
+
+
+# 4My Model Router · 15.6.3-r5.20.26
+
+## Model access for API keys
+
+In **Workspace → API keys**, use **Model groups** to create a named set. Pick one or more groups when issuing a key, or choose **Model access** on an existing key to edit its groups and individual models. The key sees the union of these selections within its account's permissions. Group changes apply to every linked key immediately. Removing the last grant leaves an empty model list. A new key without selections cannot run models, even with an exact model ID.
+
+Upgrading preserves the existing access of unrestricted keys as an editable snapshot called **Existing models**. Models added later require an explicit grant. Existing explicit selections and expiration dates stay in place.
+
+New keys default to **Never** for an administrator and **60 days** for other accounts. Enter a whole number of days from 1 to 3650, or **-1** for no expiry. The same defaults apply when creating agent links. The one-time credential file can be downloaded once. Afterward, use the key directly until it expires or you revoke it.
+
+## Find a feature
+
+- **Local inference → Installed** lists the engines on this machine. Start or stop Edge TTS and Faster Whisper here. Edge still uses Microsoft's online service. Whisper, Moonshine and Pocket use the machine's own resources. MiniLM provides local embeddings. Open **Available** to install a supported engine. **Engine settings** controls the speech defaults. Some engines download weights on first use.
+- **Workspace → Voices** manages private reference recordings. Use **Test voice** to open a compatible installed engine. **Workspace → Saved outputs** keeps speech previews and transcripts for this account. Playback and downloads require a signed-in session.
+- **Playground** has separate tabs for model requests, speech, transcription and decisions. Speech and transcription save by default. Clear **Save in Workspace** to keep only the current preview. Use **Tasks** to check progress after navigating away.
+- **Cloud routing → Build combined model** maps one name to several endpoints. Bind both image operations. Choose the attachment rule under image options. A generation request with an actual attached image can use the edit route. A description of a picture alone cannot supply an edit reference. Choose the required-source policy to reject missing images before a paid submission.
+- **Admin → Settings** loads automatically. **Admin → Image presets** controls image resizing and metadata. Select the preset in your combined image model.
+
+## Restart behavior
+
+Starting Edge TTS or Faster Whisper marks that installed engine to resume with the router. Stop keeps it off through the next restart. Turning off local audio suppresses automatic startup. No additional system service is created. The manager checks process ownership before reusing or stopping an engine. If an optional engine cannot start, the rest of the router remains available.
+
+## Decisions
+
+Use the Playground rule builder to try deterministic choices or check endpoint compatibility. The built-in model is tank-decisions. Clients use POST /v1/decisions or /api/v1/decisions with a router key. For a named alias, bind Decisions to Tank rules in the combined model editor. The alias selects the engine. Rules are supplied in each request. They are evaluated in order using case-insensitive contains, equals or starts-with comparisons. A default is required. The compatibility check is also applied when saving model bindings. No LLM or remote provider is needed for these checks.
 
 ## Cloud discovery and assignment (r5.18)
 
-In Workspace, select the account/user to manage. Under Provider accounts, choose OpenAI-compatible cloud, enter an API base URL (including its API prefix, normally /v1), enter the upstream key, and save. Click Select models on that account, search/check models, choose each capability and public model name, then Add selected models. The selected user calls the renamed models with their Tank API key at /v1 or /api/v1. Model lists are account scoped; each user key sees the model profiles assigned to that user. Endpoint suffixes follow the selected capability; advanced model settings can override the upstream path, parameters and streaming policy. Secrets remain on Tank and are not sent to clients.
+In Workspace, select the account/user to manage. Under Provider accounts, choose OpenAI-compatible cloud, enter an API base URL (including its API prefix, normally /v1), enter the upstream key, and save. Click Select models on that account, search/check models, choose each capability and public model name, then Add selected models. The selected user calls the renamed models with their Tank API key at /v1 or /api/v1. Model lists are account scoped; each key sees only the models granted to it within that account. Endpoint suffixes follow the selected capability; advanced model settings can override the upstream path, parameters and streaming policy. Secrets remain on Tank and are not sent to clients.
 
 ## Managed LocalAI and repaired audio (r5.17)
 
@@ -20,7 +66,7 @@ Add an ImageRouter.io provider account in the control panel and use the built-in
 
 ## Agent setup links (r5.5)
 
-In Agent access → Connect an agent, choose Read-only or Full access and generate a private Markdown link. The link does not expire. Its Markdown document provides the API/MCP endpoints and a separate JSON credential download that succeeds once. Store that key in the MCP client’s protected credential store. The key appears in API key management and can be revoked there or from Agent access; creation, download, and revocation are audit logged. Do not share the link or credential file.
+In Agent access → Connect an agent, choose Read-only or Full access and generate a private Markdown link. The link follows the selected key lifetime. Its Markdown document provides the API/MCP endpoints and a separate JSON credential download that succeeds once. Store that key in the MCP client’s protected credential store. The key appears in API key management and can be revoked there or from Agent access; creation, download, and revocation are audit logged. Do not share the link or credential file.
 
 # 4My Model Router v15.6.3
 

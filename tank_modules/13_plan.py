@@ -63,6 +63,9 @@ def build_plan(provider_slug, mode, headers, json_data, form_data, files_data, q
         extraction_rules=tank_dashboard.operational_settings()["values"].get("prompt_extraction_rules","[]")
     )
     pure_mode = bool(pure_param_payload)
+    route_instruction = getattr(getattr(request,"state",None),"tank_routing_instruction","")
+    if route_instruction and not pure_mode:
+        clean_prompt = route_instruction + "\n\n" + clean_prompt
     skill_controls = collect_skill_params(json_data, form_data)
     skill_provider_param_payload = dict(skill_controls.get("provider_params") or {})
     skill_aspect = skill_controls.get("aspect_ratio")
@@ -478,6 +481,12 @@ def build_plan(provider_slug, mode, headers, json_data, form_data, files_data, q
         imb_settings = {}
         imb_ui_enabled = True
         logger.warning("IMB setting lookup failed; keeping the documented default enabled.")
+    from image_output_profiles import profile_exif, select_profile
+    output_profile = None
+    if not pure_mode and mode in ("edit","create","generation"):
+        output_profile = select_profile(imb_settings,query_controls.get("image_output_profile"))
+        if not query_controls.get("disable_output_exif"):
+            proxy_exif = {**profile_exif(output_profile),**proxy_exif}
     suppress_metadata_block = bool(
         math_extra.get("_disable_metadata_block")
         or query_controls.get("disable_metadata_block")
@@ -573,6 +582,7 @@ def build_plan(provider_slug, mode, headers, json_data, form_data, files_data, q
         "geometry_guide": geometry_guide,
         "imb_requested": imb_requested,
         "imb_mode": imb_mode,
+        "image_output_profile": output_profile,
         "imb_output_fit": imb_settings.get("imb_output_fit","off") if imb_requested else "off",
         "imb_upscale_endpoint": imb_settings.get("imb_upscale_endpoint",""),
         "metadata_block_enabled": bool(geometry_guide),

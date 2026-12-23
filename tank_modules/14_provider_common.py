@@ -299,18 +299,24 @@ def validate_provider_image_submission(provider_slug, plan, payload, image_key, 
     properties = (schema or {}).get("properties") or {}
     schema_candidates = [key for key in IMAGE_KEYS if key in properties]
     schema_confirmed = bool(properties and image_key in properties)
-    if ack_mode == "strict" and provider_slug in ("replicate", "wavespeed"):
-        if not properties:
-            raise ValueError(
-                f"Image delivery stopped before paid {provider_slug} submission: no input schema was available to "
-                f"confirm image field '{image_key}'. Use image_ack=required only when intentionally bypassing strict schema confirmation."
-            )
+    if ack_mode == "strict" and provider_slug in ("replicate","wavespeed"):
+        from image_repair import ImagePreflightError
+        remembered = plan.get("verified_image_contract") or {}
+        if (not properties and (plan.get("repair_image_contract") or plan.get("remember_image_contract"))
+                and remembered.get("image_key") == image_key):
+            schema_confirmed = True
         if not schema_confirmed:
-            recognized = ", ".join(schema_candidates) or "none"
-            raise ValueError(
-                f"Image delivery stopped before paid {provider_slug} submission: field '{image_key}' is not an image "
-                f"input in the model schema. Recognized image fields: {recognized}."
-            )
+            if not properties:
+                message = (f"{provider_slug} did not provide a schema to verify image field '{image_key}'. "
+                           "Tank has no verified mapping for this edit. Refresh the model schema or try later.")
+                code, wait = "image_schema_unavailable", 15
+            else:
+                message = (f"'{image_key}' is not an image input in the {provider_slug} schema. "
+                           f"Available image fields: {', '.join(schema_candidates) or 'none'}.")
+                code, wait = "invalid_image_field", 0
+            if plan.get("provider_submit_attempted"):
+                raise ValueError(message)
+            raise ImagePreflightError(code,message,retry_after=wait)
 
     value = payload.get(image_key)
     values = value if isinstance(value, (list, tuple)) else [value]

@@ -3,7 +3,7 @@ param(
   [Parameter(Mandatory=$true)][string]$Target,
   [int]$SshPort = 22,
   [int]$AppPort = 8766,
-  [string]$InstallDir = "/opt/4my-model-router-15.6.3-r5.20.10"
+  [string]$InstallDir = "/opt/4my-model-router-15.6.3-r5.20.26"
 )
 $ErrorActionPreference = 'Stop'
 if (-not (Test-Path -LiteralPath $ReleaseZip -PathType Leaf)) { throw "ZIP not found: $ReleaseZip" }

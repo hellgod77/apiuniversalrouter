@@ -23,6 +23,9 @@ class LocalAIManager:
         if result.returncode: raise RuntimeError('Command failed: '+str(args[0])+' '+str(result.stdout or 'See job log.'))
         return result.stdout or ''
     def status(self):
+        if os.environ.get('TANK_CONTAINER')=='1':
+            return {'installed':False,'running':False,'start_on_boot':False,'version':self.VERSION,
+                    'jobs':[],'external_only':True,'message':'Add LocalAI as a provider connection.'}
         active=subprocess.run(['systemctl','is-active',self.UNIT],capture_output=True,text=True).stdout.strip()=='active'
         boot=subprocess.run(['systemctl','is-enabled',self.UNIT],capture_output=True,text=True).stdout.strip()=='enabled'
         return {'installed':(self.root/'local-ai').exists(),'running':active,'start_on_boot':boot,'version':self.VERSION,'jobs':list(self.jobs.values())[-20:]}
@@ -88,6 +91,8 @@ WantedBy=multi-user.target
         @app.post('/api/v15/admin/localai/{action}')
         async def action(action:str,request:Request):
             user=self.control.session_user(request,roles=('admin',),csrf=True);body=await request.json()
+            if os.environ.get('TANK_CONTAINER')=='1':
+                raise HTTPException(409,'Use a LocalAI container and add its /v1 URL in Connections.')
             if action=='register':
                 model=str(body.get('model') or '').strip();cap=str(body.get('capability') or 'chat')
                 if cap not in {'chat','responses','completions','embeddings','audio.speech','audio.transcribe','audio.translate'}: raise HTTPException(422,'Choose a supported capability.')
@@ -99,6 +104,8 @@ WantedBy=multi-user.target
         @app.get('/api/v15/admin/localai/runtime-log')
         async def runtime_log(request:Request):
             self.control.session_user(request,roles=('admin',))
+            if os.environ.get('TANK_CONTAINER')=='1':
+                return {'log':'Use the logs of the external LocalAI container.'}
             text=await asyncio.to_thread(self.command,['journalctl','-u',self.UNIT,'-n','150','--no-pager'])
             return {'log':text}
         @app.get('/api/v15/admin/localai/models')

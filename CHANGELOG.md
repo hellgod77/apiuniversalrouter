@@ -1,3 +1,95 @@
+# 15.6.3-r5.20.26
+
+Added Docker and Portainer deployment options, startup file overlays, persistent router data and the admin bootstrap check. Restricted network interface discovery can now fail gracefully. LocalAI service controls are disabled in Docker. See RELEASE-15.6.3-r5.20.26.md.
+
+# 15.6.3-r5.20.25
+
+Models is now the signed-in landing page. Build a single ID across provider connections and local engines, see routes and grants, manage individual keys and test the exact selection. Updated provider discovery, vision input, response display and setup guidance. See RELEASE-15.6.3-r5.20.25.md.
+
+# 15.6.3-r5.20.24
+
+This revision refreshes installed Whisper models on startup, identifies the signed updater on HTTPS mirrors, and keeps managed dependencies available across updates.
+
+# Release 15.6.3-r5.20.23
+
+In Models select multiple upstream cards, choose Combine selected, give the client one name, and add, reorder or remove routes by endpoint. Choose the input trigger for each. First match wins unless an explicit routing rule or the optional AI selector chooses within that group. No automatic second paid generation. Use Refresh list or Look up model for live metadata. Save verifies discovery. Use Playground separately for inference. Assign the new alias in Workspace → API keys → Model access.
+
+Ask the router queues a background session. Use Workspace → Repair sessions after navigating away. If the gateway drops the connection, check that session before resubmitting.
+
+For new Tank-key images use GET /api/v1/results/{tank_result_id}?index=0 or /v1/results/{tank_result_id}. Send the SAME Tank key. The zero-based index selects a specific output. Optional format values are image, metadata, url (key still required), and b64_json. The primary normalized image is encrypted on disk for ten minutes by default, or 30 days when retained. Provider originals and temporary signed links are separate. Uncached third-party passthrough URLs and old logs do not automatically gain this index. MCP view_image returns actual pixels up to 32 MiB. A vision-capable client must consume the tool result. No inspection or retry should be claimed on missing pixels.
+
+Workspace → Tools supports restricted Python expressions over text. This is not unrestricted Python execution on the host. A named expression may send text to one allowed /v1 chat model with explicit inference confirmation. The error template returns log evidence for the calling LLM to explain. The image verification template returns bytes for comparison by a vision model. Do not regenerate to inspect.
+
+Admin → Check updates and the updates.check agent operation compare signed inventories. Activation stays with the Linux operator. See the installer guide.
+
+# 15.6.3-r5.20.23
+
+- Added per-account model groups, explicit model access, owner-based expiry defaults and numeric lifetimes for API and agent keys. Existing clients keep their current catalog through an upgrade snapshot. The key list shows group memberships and individual grants.
+
+# 15.6.3-r5.20.19
+
+- Route generation requests with image inputs through the selected editing endpoint according to each combined model's policy.
+- Add a dedicated image preset editor with five editable starters, sample preview, and AI-assisted form filling.
+- Expose resize, output quality and EXIF controls while keeping existing output settings and bindings.
+
+# 15.6.3-r5.20.18
+
+- Compose one client model across providers and endpoints. Look up exact Replicate models when absent from catalog pages.
+- Keep Chat Completions and Responses delivery consistent with the connected client, including buffered SSE for an upstream JSON result.
+- Add PostgreSQL vector storage with a pinned embedding model, exact embedding reuse, and owner-scoped document search.
+
+# 15.6.3-r5.20.17
+
+- Save one text model with native Chat Completions and Responses, selected by request URI.
+- Add directly from Models, separate cloud setup into responsive tabs, and check provider metadata at Save.
+- Show advertised capabilities and vision evidence, persist MiniLM across revisions, and link completed local voice previews from logs.
+
+# 15.6.3-r5.20.16
+
+- Add selectable image processing presets, optional HTTP upscalers, EXIF camera profiles, sample previews, and per-model assignments.
+- Add settings validation and readback, saved AI repair sessions, and bounded native schema repair that remembers verified fields.
+- Add ordered prompt rules for named Tank models. Hide image-only controls for text models.
+- Fix duplicated hosts in absolute cloud image URLs so follow-up readers can retrieve the returned bytes.
+
+# 15.6.3-r5.20.15
+
+- Recover WaveSpeed edit schemas from the public schema or authenticated model catalog with faster recovery after failed lookups. Check for a verified edit sibling, reuse exact-model fields learned from valid submissions, and allow explicit schema refresh. Unknown mappings still stop before submission.
+- Add Fix it in log details and Workspace repair sessions. Browser and MCP share asynchronous saved session progress, tool calls, Chat Completions and Responses support, and the existing staged source repair and rollback. Opt-in diagnostic inputs can include returned images, a retained video frame, or a transcript from the local Whisper service.
+- Keep Replicate terminal failures distinct from polling failures. Recheck the same accepted prediction up to six consecutive transient lookup failures. Provider moderation remains terminal.
+- Improve audio capability diagnostics and let Whisper choose an automatic supported precision after switching to CUDA. Report incompatible explicit precision selections. Pocket TTS reports its actual PyTorch CUDA availability and Moonshine remains CPU-only.
+
+# 15.6.3-r5.20.14
+
+- Run console speech previews in server-side background jobs. The submit returns immediately; the console follows the job and retrieves the audio when ready.
+- Store the preview encrypted and accessible only to the job's account for up to an hour. Concurrency and output size are bounded. The OpenAI speech API retains its existing synchronous and streaming response behavior.
+- Includes the inline log and media preview release, live task navigation, and the Moonshine clone reference transcription fix.
+
+# 15.6.3-r5.20.13
+
+- Expand request summaries and AI review in the log row. Fetch summary metadata on expansion, full JSON on demand, and media only when opening its preview or lightbox. The preview includes a direct original download.
+- Convert Moonshine voice references without saved transcripts with local speech recognition before initializing the clone. Report queue, transcription, loading, synthesis and encoding phases.
+- Show speech, transcription and Playground requests immediately in Tasks. A task can reopen its original screen or jump to the request log when the server assigns an ID.
+- Scope console audio trace visibility to the authenticated owner and correlate worker stages with the originating task. Return one request ID header from Playground.
+
+# 15.6.3-r5.20.12
+
+- Replace the upstream picker with a responsive capability checklist. One public ID can have separate generation and edit bindings. WaveSpeed siblings resolve to the appropriate upstream IDs, and existing routes keep their settings on repeat import.
+- Use the provider's published image field where available, with an editable field and schema lookup for edits. Import selected capabilities in a single database transaction.
+- Open related settings from endpoint details. Switch a saved model's generation and edit operations directly in Playground. Switching to generation clears a previously attached edit source.
+- Load compact text rows for logs and live progress. Open a selected request for payloads, media previews, originals, download and AI review. The list transfers no media.
+- Add a per-key 10-minute chart and expose the same buckets in existing API/MCP usage results.
+- Add saved-route configuration checks to the console and MCP, and verify the console status and model catalog before reporting a source repair as healthy.
+
+# 15.6.3-r5.20.11
+
+- Serve the dashboard from compact telemetry instead of decoding retained inference records on the request path. Expensive refreshes run in the background. Model lists can use the current catalog during discovery.
+- Cache eligible deterministic, non-streaming cloud text responses in a bounded encrypted SQLite cache. The existing encrypted media store remains separate.
+- Send generation requests carrying source images to compatible edit routes. For owned models, enable validated image input repair to reuse exact image-field and dimension constraints in SQLite. The schema must support the chosen field for it to be learned.
+- Add optional ordered model fallback for confirmed technical preflight errors and a configurable native image response deadline. If a tracked request outlives the deadline, the 504 response includes its request ID for checking Logs before retrying.
+- Optional Tank prompt enhancement and source vision are separate settings. Provider policy refusals should be surfaced without rewriting the request to defeat provider enforcement.
+- Show API key usage totals, including reported tokens, and let owners remove inactive keys from their key list while retaining audit history.
+- Organize Cloud Routing around provider model discovery and saved route profiles, keep navigation icons available when the sidebar is collapsed, and provide a floating contextual Router AI button for administrators.
+
 # 15.6.3-r5.20.1
 
 - Fixed misleading audio availability: disabled audio remains visible, with a prominent enable switch and per-engine installed state; saved TTS/STT defaults are selected for previews.

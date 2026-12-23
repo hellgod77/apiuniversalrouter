@@ -13,6 +13,11 @@ from pathlib import Path
 STT = {}
 TTS = {}
 VOICES = {}
+PROTOCOL = sys.stdout
+
+
+def progress(stage):
+    print("4MY_PROGRESS " + stage, file=PROTOCOL, flush=True)
 
 def wav_samples(path):
     from moonshine_voice import load_wav_file
@@ -28,6 +33,7 @@ def run(job):
     if operation == "transcribe":
         from moonshine_voice import Transcriber, get_model_for_language
         language = job.get("language") or "en"
+        if job.get("report_progress", True): progress("recognizing_speech")
         model_load_started = time.perf_counter()
         if language not in STT:
             for old in STT.values(): old.close()
@@ -59,15 +65,25 @@ def run(job):
             for old in TTS.values():
                 if hasattr(old, "close"): old.close()
             TTS.clear()
+            transcript = str(job.get("reference_text") or "").strip()
+            if job.get("reference_path") and not transcript:
+                progress("transcribing_voice_reference")
+                reference = run({"operation": "transcribe", "language": language,
+                                 "path": job["reference_path"], "report_progress": False})
+                transcript = reference["text"].strip()
+                if not transcript:
+                    raise ValueError("No speech was recognized in the reference clip. Use a clear sample with its spoken words.")
+            progress("loading_voice")
             synth = TextToSpeech().language(language)
             if job.get("reference_path"):
                 synth.cloning().load()
-                synth.clone_from(job["reference_path"], transcript=job.get("reference_text") or None)
+                synth.clone_from(job["reference_path"], transcript=transcript)
             else:
                 synth.voice(voice).load()
             TTS[cache_key] = synth
         model_load_ms = round((time.perf_counter() - model_load_started) * 1000, 2)
         synthesis_started = time.perf_counter()
+        progress("synthesizing_speech")
         samples, rate = TTS[cache_key].synthesize(job["text"], speed=job.get("speed", 1.0))
         synthesis_ms = round((time.perf_counter() - synthesis_started) * 1000, 2)
     elif engine == "pocket":
@@ -79,6 +95,7 @@ def run(job):
         model_load_started = time.perf_counter()
         if cache_key not in TTS:
             TTS.clear(); VOICES.clear()
+            progress("loading_voice")
             model = TTSModel.load_model(language=language)
             if device == "cuda": model = model.to("cuda")
             TTS[cache_key] = model
@@ -86,6 +103,7 @@ def run(job):
         model_load_ms = round((time.perf_counter() - model_load_started) * 1000, 2)
         model = TTS[cache_key]
         synthesis_started = time.perf_counter()
+        progress("synthesizing_speech")
         samples = model.generate_audio(VOICES[cache_key], job["text"]).detach().cpu().tolist()
         synthesis_ms = round((time.perf_counter() - synthesis_started) * 1000, 2)
         rate = model.sample_rate
@@ -100,10 +118,17 @@ def run(job):
 
 if __name__ == "__main__":
     if "--capabilities" in sys.argv:
-        value={"pocket_nvidia_available":False,"moonshine_nvidia_available":False}
+        value={"pocket_nvidia_available":False,"moonshine_nvidia_available":False,
+               "pocket_cuda_diagnostic":"PyTorch is not installed.","moonshine_processor":"CPU"}
         try:
             import torch
             value["pocket_nvidia_available"]=bool(torch.cuda.is_available())
+            if value["pocket_nvidia_available"]:
+                value["pocket_cuda_diagnostic"]=""
+            elif not torch.version.cuda:
+                value["pocket_cuda_diagnostic"]="Pocket TTS is installed with CPU-only PyTorch."
+            else:
+                value["pocket_cuda_diagnostic"]=f"PyTorch CUDA {torch.version.cuda} cannot access a compatible NVIDIA device."
             value["nvidia_names"]=[torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())] if value["pocket_nvidia_available"] else []
         except ImportError: pass
         print(json.dumps(value));sys.exit(0)

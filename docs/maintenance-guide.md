@@ -31,7 +31,7 @@ maintenance.capture {page:'logs',mobile:true} creates a one-shot browser job. Th
 Only a vision-capable helper can inspect screenshot pixels. A coding-only model may still inspect source/DOM errors, but must not claim to have seen an image it cannot process.
 
 ## Deployment constraints
-Active service is 4my-model-router-v15.6.3.service on port 8766. Source is this tagged r5.20.1 repair directory; existing users, keys and settings remain in /var/lib/4my-model-router-v15.6.3. Never edit/stop v17 or any other host. Do not reset the database. Do not rotate keys as a debugging step.
+Active service is 4my-model-router-v15.6.3.service on port 8766. Read RELEASE.json for the active build and the working directory of this service for its source; existing users, keys and settings remain in /var/lib/4my-model-router-v15.6.3. Never edit/stop v17 or any other host. Do not reset the database. Do not rotate keys as a debugging step.
 Known audio compatibility bug fixed: standard tts-1/tts-1-hd/whisper-1 names fall back to configured local engines only when no owned cloud profile with that name exists. Read-only keys stay read-only unless their owner explicitly chooses otherwise.
 A permanent maintenance note must identify what was inspected, what changed, what was actually tested, remaining uncertainty and how to roll back. No invented success or vague 'should work'.
 

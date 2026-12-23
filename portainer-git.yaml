@@ -1,0 +1,26 @@
+# Docker Standalone. Select Git Repository and this file as the Compose path.
+services:
+  router:
+    image: 4my-model-router:15.6.3-r5.20.26
+    build: .
+    pull_policy: build
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 35s
+    env_file:
+      - stack.env
+    environment:
+      PORT: "${PORT:-8766}"
+      ROUTER_REQUIRE_ADMIN: "1"
+    ports:
+      - "${ROUTER_BIND_IP:-0.0.0.0}:${ROUTER_HOST_PORT:-18766}:${PORT:-8766}"
+    volumes:
+      - router-data:/data
+      - ${ROUTER_STARTUP_DIR:-router-startup}:/startup:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  router-data:
+  router-startup:

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-RELEASE_TAG="15.6.3-r5.20.10"
+RELEASE_TAG="15.6.3-r5.20.26"
 ARCHIVE=""
 INSTALL_DIR="${TANK_INSTALL_DIR:-/opt/4my-model-router-${RELEASE_TAG}}"
 SERVICE_NAME="${TANK_SERVICE_NAME:-4my-model-router-${RELEASE_TAG}}"
@@ -33,6 +33,8 @@ done
 [[ "${EUID}" -eq 0 ]] || { echo "Run this installer as root." >&2; exit 1; }
 [[ "$INSTALL_DIR" == /opt/* && "$INSTALL_DIR" != *".."* ]] || { echo "Install path must be a versioned directory under /opt." >&2; exit 2; }
 [[ "$PORT_VALUE" =~ ^[0-9]{1,5}$ ]] && ((PORT_VALUE > 0 && PORT_VALUE < 65536)) || { echo "Invalid port." >&2; exit 2; }
+[[ "$SERVICE_NAME" =~ ^[A-Za-z0-9_.-]+$ && "$INSTALL_DIR" =~ ^/opt/[A-Za-z0-9._/-]+$ ]] || { echo "Unsafe service or installation path";exit 2; }
+[[ ! -e "/etc/systemd/system/$SERVICE_NAME.service" ]] || { echo "Existing service. Use update.py or choose a separate service name.";exit 2; }
 command -v python3 >/dev/null || { echo "Install Python 3 first." >&2; exit 1; }
 command -v unzip >/dev/null || { echo "Install unzip first." >&2; exit 1; }
 
@@ -66,9 +68,20 @@ STAGE="${INSTALL_DIR}.installing"
 [[ ! -e "$STAGE" ]] || { echo "Staging path already exists: $STAGE. Remove it manually after checking it." >&2; exit 1; }
 mkdir -p "$STAGE"
 cp -a "$SOURCE/." "$STAGE/"
-python3 -m venv "$STAGE/.venv"
+"${TANK_PYTHON:-python3}" -m venv "$STAGE/.venv"
 "$STAGE/.venv/bin/pip" install --disable-pip-version-check -r "$STAGE/requirements.txt"
 mv -- "$STAGE" "$INSTALL_DIR"
+# Refresh venv console entry points after the staging directory moves.
+"$INSTALL_DIR/.venv/bin/python" - "$STAGE" "$INSTALL_DIR" <<'PY'
+from pathlib import Path
+import sys
+old,new=sys.argv[1:]
+for path in (Path(new)/'.venv/bin').iterdir():
+    if path.is_symlink() or not path.is_file():continue
+    raw=path.read_bytes()
+    if raw.startswith(b'#!') or path.name.startswith('activate'):
+        path.write_bytes(raw.replace(old.encode(),new.encode()))
+PY
 chmod 700 "$INSTALL_DIR"
 
 cat >"/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
@@ -82,6 +95,9 @@ Type=simple
 User=root
 Group=root
 WorkingDirectory=${INSTALL_DIR}
+Environment=TANK_LOCAL_AUDIO_DATA_ROOT=${DATA_DIR}/audio
+Environment=TANK_LOCAL_AUDIO_SHARED_RUNTIME=${DATA_DIR}/audio-runtime
+Environment=TANK_LOCAL_SERVICE_RUNTIME_ROOT=${DATA_DIR}/services
 Environment=TANK_SERVICE_UNIT=${SERVICE_NAME}.service
 Environment=PORT=${PORT_VALUE}
 Environment=TANK_BASE_PATH=${BASE_PATH_VALUE}
@@ -101,4 +117,10 @@ WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
 systemctl enable --now "${SERVICE_NAME}.service"
+ready=0
+for n in {1..60};do
+ if curl --max-time 3 -fsS "http://127.0.0.1:$PORT_VALUE$BASE_PATH_VALUE/api/v15/status" 2>/dev/null | python3 -c 'import sys,json; sys.exit(json.load(sys.stdin)["versions"]["core"]!=sys.argv[1])' "$RELEASE_TAG" 2>/dev/null && systemctl is-active --quiet "$SERVICE_NAME"; then ready=1;break;fi
+ sleep 2
+done
+[[ "$ready" == 1 ]] || { echo "Health check failed. Review journalctl -u $SERVICE_NAME.";exit 1; }
 echo "Installed ${RELEASE_TAG} at ${INSTALL_DIR} on port ${PORT_VALUE}. Runtime data: ${DATA_DIR}."

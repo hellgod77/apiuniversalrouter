@@ -115,3 +115,46 @@ No arbitrary generated code is executed by v16 model recipes. Schemas,
 mappings, static/default parameters, polling and output normalization are
 data stored in SQL and loaded per request. This covers model-specific payload
 injection without adding FastAPI routes for every model.
+
+## Check model routes
+
+Use `models.check` to check saved capability routes before running inference. The optional
+`query.public_id` limits the check to one client model. A saved model name can have
+both `images.generate` and `images.edit` profiles, including different provider model
+IDs. Report a missing schema or unresolved binding in the check result. Use the
+Playground for an inference test with explicit paid-call confirmation when applicable.
+
+Use `keys.usage` for an owned key's totals and ten-minute intervals. Use `logs.detail`
+for the specific trace and `media.get` to inspect an owned retained output. Run
+`models.check` again after a repair and record the validation in the maintenance note.
+
+## Log-linked repair sessions
+
+Call maintenance.session with request_id or a message. It returns a conversation_id
+immediately. Read maintenance.conversations with query.id set to that value to see
+progress and saved messages. Send another turn with conversation_id. Set
+repair_enabled to true only for an authorized mutation turn. Media from the linked
+request is considered only when include_media is true. Image attachments, sampled
+video frames and local audio excerpts are labeled by what was supplied. Existing
+maintenance.status reports source patch validation and rollback after a restart.
+
+## Settings and named routes
+
+Retrieve the authenticated Tank schema before changing settings. Use settings.read for the current values and definitions. Use settings.test with a group name and proposed values to run a local validation. Only request an upstream upscaler test with explicit authorization. Use settings.save for an agreed change with validation and rollback notes.
+
+Use routing.models.list for the saved bindings and policy. Use routing.models.test to preview ordered rules without inference. A rule may select only a saved route already bound to its capability. Preserve existing policy when changing unrelated fields. For an image preflight failure, report the request and repair references and whether a provider job was submitted. A schema refresh does not require another inference call.
+
+## Verify model setup
+
+Retrieve the authenticated Tank schema and the selected provider catalog. Use models.verify with an account_id and proposed routes to check advertised model capabilities. Distinguish a catalog check from an inference test. Use one public model ID for native Chat Completions and Responses and keep supported capability evidence with the saved model. Treat missing vision metadata as unverified.
+
+## Composed routes and vector collections
+
+Use the authenticated Tank schema to locate models.compose and vector.search. Distinguish verified catalog capabilities from inference-tested routes. A combined model has one public ID and a capability binding for each configured endpoint. When querying an indexed collection, use the calling account's collection and the selected vector model.
+
+
+Use GET /api/v1/results/{tank_result_id}?index=0 or /v1/results/{tank_result_id}. Send the SAME Tank key. The zero-based index selects a specific output. Optional format values are image, metadata, url (key still required), and b64_json. The primary normalized image is encrypted on disk for ten minutes by default, or 30 days when retained. Provider originals and temporary signed links are separate. Uncached third-party passthrough URLs and old logs do not automatically gain this index. MCP view_image returns actual pixels up to 32 MiB. A vision-capable client must consume the tool result. No inspection or retry should be claimed on missing pixels.
+
+Workspace → Tools supports restricted Python expressions over text. This is not unrestricted Python execution on the host. A named expression may send text to one allowed /v1 chat model with explicit inference confirmation. The error template returns log evidence for the calling LLM to explain. The image verification template returns bytes for comparison by a vision model. Do not regenerate to inspect.
+
+Admin → Check updates and the updates.check agent operation compare signed inventories. Activation stays with the Linux operator. See the installer guide.

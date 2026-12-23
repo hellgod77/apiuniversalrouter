@@ -4,136 +4,113 @@
   const popover = document.getElementById("activityPopover");
   const count = document.getElementById("activityCount");
   const list = document.getElementById("activityItems");
-  const clearButton = document.getElementById("activityClear");
-  if (!toggle || !popover || !count || !list) return;
+  const clear = document.getElementById("activityClear");
+  const live = document.getElementById("activityLive");
+  const tasks = new Map(), dismissed = new Set();
+  let signedIn = false;
 
-  const tasks = new Map();
-  const dismissed = new Set();
-  const now = () => Date.now();
+  function setOpen(open) {
+    popover.hidden = !open;
+    toggle.setAttribute("aria-expanded",String(open));
+  }
   function render() {
-    const items = [...tasks.values()].filter(item => !dismissed.has(item.id)).sort((a, b) => b.updated - a.updated).slice(0, 20);
-    const running = items.filter((item) => item.status === "running").length;
-    toggle.hidden = items.length === 0;
-    count.textContent = String(running || items.length);
-    toggle.setAttribute("aria-label", running ? running + " background task(s) running" : "Recent background tasks");
+    const items = [...tasks.values()].filter(task => !dismissed.has(task.id))
+      .sort((a,b) => b.updated-a.updated).slice(0,20);
+    const running = items.filter(task => task.state==="running").length;
+    toggle.hidden = !signedIn && !items.length;
+    toggle.classList.toggle("has-running-tasks",running>0);
+    count.textContent=String(running || items.length);
+    toggle.setAttribute("aria-label",running?"Tasks · "+running+" running":"Tasks");
+    const opened=new Set([...list.querySelectorAll("details[open]")].map(el=>el.parentElement.dataset.taskId));
     list.replaceChildren();
-    if (!items.length) {
-      const empty = document.createElement("p");
-      empty.textContent = "No recent tasks.";
-      list.append(empty);
-      return;
-    }
-    for (const item of items) {
-      const row = document.createElement("article");
-      row.className = "activity-row " + (item.status === "failed" ? "failed" : item.status === "done" ? "done" : "running");
-      const open = document.createElement("button");
-      open.type = "button";
-      open.className = "activity-item";
-      open.textContent = item.label + " — " + (item.message || (item.status === "running" ? "Working…" : item.status === "failed" ? "Error" : "Done"));
-      open.dataset.taskPage = item.page || "logs";
-      if (item.requestId) open.dataset.taskRequest = item.requestId;
-      row.append(open);
-      const details = document.createElement("details");
-      const summary = document.createElement("summary"); summary.textContent = "Progress and details";
-      const log = document.createElement("pre"); log.className = "activity-log";
-      log.textContent = (item.history || []).slice(-30).join("\n") || item.message || "No additional details.";
-      details.append(summary, log);
-      row.append(details);
-      if (item.status !== "running") {
-        const clear = document.createElement("button"); clear.type = "button"; clear.className = "activity-clear-one";
-        clear.textContent = "Clear"; clear.dataset.clearTask = item.id; row.append(clear);
+    for (const task of items) {
+      const row=document.createElement("article");
+      row.className="activity-row "+task.state;
+      row.dataset.taskId=task.id;
+      function jump(text,page) {
+        const button=document.createElement("button");
+        button.type="button";button.className="activity-item";button.textContent=text;
+        button.onclick=()=>{
+          setOpen(false);
+          window.dispatchEvent(new CustomEvent("tank-open-task",{detail:{page,tab:task.tab,requestId:task.requestId,session:task.session}}));
+        };
+        row.append(button);
+      }
+      jump(task.label+" — "+task.message,task.page);
+      if(task.requestId && task.page!=="logs")jump("Open request log","logs");
+      const details=document.createElement("details"), summary=document.createElement("summary"), history=document.createElement("pre");
+      details.open=opened.has(task.id);
+      summary.textContent="Progress and details";history.className="activity-log";
+      history.textContent=task.history.slice(-30).join("\n") || task.message;
+      details.append(summary,history);row.append(details);
+      if(task.state!=="running"){
+        const remove=document.createElement("button");
+        remove.type="button";remove.className="activity-clear-one";remove.textContent="Clear";
+        remove.onclick=()=>{dismissed.add(task.id);render()};
+        row.append(remove);
       }
       list.append(row);
     }
-    if (clearButton) clearButton.disabled = !items.some(item => item.status !== "running");
+    if(!items.length)list.textContent="No recent tasks.";
+    clear.disabled=!items.some(task=>task.state!=="running");
   }
-
-  function makeTask(label, options) {
-    const id = "local-" + now() + "-" + Math.random().toString(36).slice(2, 8);
-    const item = {id, label: String(label || "Working"), page: options.page || "status", status: "running", message: "", history: [], updated: now()};
-    tasks.set(id, item);
+  function change(task,state,message,announce=true) {
+    if(task.state===state && task.message===message)return;
+    task.state=state;task.message=message;task.updated=Date.now();
+    task.history.push(new Date().toLocaleTimeString()+" · "+message);
+    if(announce)live.textContent=task.label+" — "+message;
     render();
-    function finish(status, message) {
-      item.status = status;
-      item.message = String(message || (status === "done" ? "Done" : "Error"));
-      item.updated = now();
-      render();
-    }
-    return {
-      progress(message) { item.message = String(message || "Working…"); item.history.push(new Date().toLocaleTimeString() + " · " + item.message); item.updated = now(); render(); },
-      complete(message) { finish("done", message || "Done"); },
-      fail(message) { finish("failed", message || "Error"); },
+  }
+  function begin(label,options={}) {
+    const id=Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,"0")).join("");
+    const task={id,label,page:options.page||"status",tab:options.tab||"",requestId:options.requestId||"",state:"running",message:"Starting…",history:[],updated:Date.now()};
+    tasks.set(id,task);live.textContent=label+" started.";render();
+    return {id,
+      attachSession(session){task.session=session;render()},
+      attachRequest(requestId){if(requestId){task.requestId=requestId;render()}},
+      progress(message){change(task,"running",message||"Working…")},
+      complete(message){change(task,"done",message||"Done")},
+      fail(message){change(task,"failed",message||"Error")},
     };
   }
-
-  function begin(label, options) {
-    return makeTask(label, options || {});
-  }
-
   function syncRemote(payload) {
-    const rows = Array.isArray(payload && payload.items) ? payload.items : [];
-    const seen = new Set();
-    const current = now();
-    for (const row of rows) {
-      if (!row || !row.request_id) continue;
-      const id = "remote-" + row.request_id;
-      const status = String(row.status || "").toLowerCase();
-      const terminal = status === "complete" || status === "failed";
-      const updated = Number(row.updated_at || row.created_at || 0) * 1000;
-      if (terminal && updated && current - updated > 120000) continue;
+    const now=Date.now(),seen=new Set();
+    for(const row of payload?.items || []){
+      if(!row.request_id)continue;
+      const id="remote-"+row.request_id,updated=Number(row.updated_at||row.created_at||0)*1000;
+      const state=row.status==="complete"?"done":row.status==="failed"?"failed":"running";
+      const message=row.error||String(row.stage||"Working").replaceAll("_"," ");
+      const own=(row.ui_task_id && tasks.get(row.ui_task_id))
+        || [...tasks.values()].find(task=>!task.id.startsWith("remote-") && task.requestId===row.request_id);
+      if(own){
+        own.requestId=row.request_id;
+        if(own.state==="running" && own.message!==message){
+          own.message=message;
+          own.history.push(new Date().toLocaleTimeString()+" · "+message);
+          own.updated=updated||now;
+        }
+        tasks.delete(id);
+        continue;
+      }
+      if(updated && now-updated>(state==="running"?900000:120000))continue;
       seen.add(id);
-      tasks.set(id, {
-        id,
-        requestId: String(row.request_id),
-        page: "logs",
-        label: [row.model || row.provider || "Model request", row.endpoint].filter(Boolean).join(" · "),
-        status: terminal ? (status === "failed" ? "failed" : "done") : "running",
-        message: row.error || row.stage || (terminal ? (status === "failed" ? "Failed" : "Done") : "Working…"),
-        history: [row.error || row.stage || (terminal ? (status === "failed" ? "Failed" : "Done") : "Working…")],
-        updated: updated || current,
-      });
+      const previous=tasks.get(id);
+      const history=previous?.history||[];
+      if(!previous || previous.message!==message)history.push(new Date().toLocaleTimeString()+" · "+message);
+      tasks.set(id,{id,requestId:row.request_id,label:[row.model||row.provider||"Request",row.endpoint].filter(Boolean).join(" · "),
+        page:"logs",state,message,history,updated:updated||now});
     }
-    for (const [id, item] of tasks) {
-      if (id.startsWith("remote-") && !seen.has(id) && item.status === "running" && current - item.updated > 900000) tasks.delete(id);
-    }
+    for(const [id,task] of tasks)if(id.startsWith("remote-")&&!seen.has(id)&&task.state==="running"&&now-task.updated>900000)tasks.delete(id);
     render();
   }
-
-  toggle.addEventListener("click", () => {
-    popover.hidden = !popover.hidden;
-    toggle.setAttribute("aria-expanded", String(!popover.hidden));
-  });
-  document.addEventListener("click", (event) => {
-    if (event.target.closest("#activityToggle, #activityPopover")) return;
-    popover.hidden = true;
-    toggle.setAttribute("aria-expanded", "false");
-  });
-  list.addEventListener("click", (event) => {
-    const clear = event.target.closest("[data-clear-task]");
-    if (clear) { dismissed.add(clear.dataset.clearTask); render(); return; }
-    const button = event.target.closest("[data-task-page]");
-    if (!button) return;
-    const nav = document.querySelector('[data-page="' + button.dataset.taskPage + '"]');
-    if (nav) nav.click();
-    if (button.dataset.taskRequest) {
-      window.setTimeout(() => {
-        const search = document.getElementById("logSearch");
-        if (!search) return;
-        search.value = button.dataset.taskRequest;
-        search.dispatchEvent(new Event("input", {bubbles: true}));
-      }, 100);
-    }
-    popover.hidden = true;
-    toggle.setAttribute("aria-expanded", "false");
-  });
-
-  clearButton?.addEventListener("click", () => {
-    for (const [id, item] of tasks) if (item.status !== "running") dismissed.add(id);
+  toggle.onclick=()=>setOpen(popover.hidden);
+  document.addEventListener("click",event=>{if(!event.target.closest("#activityToggle,#activityPopover"))setOpen(false)});
+  clear.onclick=()=>{for(const task of tasks.values())if(task.state!=="running")dismissed.add(task.id);render()};
+  window.TankTasks={begin,syncRemote,setSignedIn(value){
+    signedIn=Boolean(value);
+    if(!signedIn){tasks.clear();dismissed.clear();setOpen(false);live.textContent="";}
     render();
-  });
-
-  window.TankTasks = {begin, syncRemote, clearRemote() {
-    for (const [id, item] of tasks) if (id.startsWith("remote-") && item.status !== "running") dismissed.add(id);
-    render();
+  },clearRemote(){
+    for(const task of tasks.values())if(task.id.startsWith("remote-") && task.state!=="running")dismissed.add(task.id);render();
   }};
 })();

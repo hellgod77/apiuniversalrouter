@@ -1,0 +1,24 @@
+services:
+  router:
+    image: 4my-model-router:15.6.3-r5.20.26
+    build: .
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 35s
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PORT: "${PORT:-8766}"
+    ports:
+      - "${ROUTER_BIND_IP:-127.0.0.1}:${ROUTER_HOST_PORT:-18766}:${PORT:-8766}"
+    volumes:
+      - router-data:/data
+      - ./startup:/startup:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  router-data:

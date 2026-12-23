@@ -28,3 +28,13 @@
 #logList .log-media-item img,#logList .log-media-item video,#logList .log-media-item audio{max-width:100%}
 @media(max-width:1050px){#logList .listrow{grid-template-columns:repeat(2,minmax(0,1fr))}#logList .listrow>div:nth-child(4),#logList .listrow>.actions{grid-column:1/-1}}
 @media(max-width:640px){#logList .listrow{grid-template-columns:minmax(0,1fr);gap:8px;padding:12px 4px}#logList .listrow>div:nth-child(4),#logList .listrow>.actions{grid-column:auto}#logList .listrow>.actions>*{max-width:100%}}
+
+/* Settings and named model routing */
+.settings-group[hidden], .settings-group [hidden], .editorform [hidden] { display:none !important; }
+.settings-group .formactions { display:flex;gap:.5rem;flex-wrap:wrap;margin:.75rem 0; }
+.settings-control-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr));gap:.75rem;margin:.65rem 0;min-width:0;}
+.settings-group .camera-fields {padding:.75rem;border:1px solid var(--line,#41536a);border-radius:.5rem;}
+.preset-preview img {display:block;max-width:min(20rem,100%);max-height:16rem;object-fit:contain;border-radius:.35rem;}
+.rule-row {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr));gap:.65rem;margin:.65rem 0;padding:.6rem;border:1px solid var(--line,#41536a);border-radius:.5rem;}
+.rule-row textarea {min-width:0;resize:vertical;}
+.settings-group select,.editorform select {max-width:100%;}

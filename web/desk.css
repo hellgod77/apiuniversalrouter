@@ -1,0 +1,62 @@
+:root{--brand:#4946bf;--wash:#eeefff;--edge:#dfe3ec;--muted:#596579;--line:var(--edge);--paper:#f6f8fc;--surface-2:#f1f4fa;--ink:#17243c;--accent:var(--brand)}
+:root[data-theme=dark]{--brand:#abaaff;--wash:#252747;--muted:#a2afc5;--surface:#121925;--surface-2:#1a2333;--paper:#0b111b;--ink:#e3eaf6;--line:#293448;--accent:var(--brand)}
+body{background:var(--paper);color:var(--ink);font-size:14px}
+[hidden]{display:none!important}
+body :is(input,textarea,select){background:var(--surface);color:var(--ink);border-color:var(--line);padding:10px;min-width:0}
+body button:not(.secondary,.danger,.iconbutton,.catalog-item,.navlinkbutton):not(nav button,.flowbar button,.actions button,.activity-item,.sidebar-account button){background:#514acb;color:white;border-color:#514acb}
+body button.secondary{background:var(--surface);color:var(--ink);border-color:var(--line)}
+body button:hover:not(:disabled){filter:brightness(.94)}
+body button:focus-visible,body input:focus,body select:focus{outline:2px solid var(--brand);outline-offset:2px}
+body .sidebar,body .topbar,body .scopebar{background:var(--surface)}
+body .brandmark{background:#514acb;color:white;border-radius:10px}
+body .primarynav button{min-height:44px;gap:10px}
+body .primarynav button.active,.secondarynav button.active,body button.picked{color:var(--brand)!important;background:var(--wash)!important;border-color:transparent}
+body .appmain .pagepanel.consolepage{max-width:1540px;margin-inline:auto}
+body #page-models{background:none;border:0;padding:0;box-shadow:none}
+.deskHead,.deskFilters,.flowbar,#opChoices,#testPath,.modelCard .formactions{display:flex;align-items:center;flex-wrap:wrap;gap:9px}
+.deskHead{justify-content:space-between;margin:0 0 14px}
+.deskHead h1,.deskHead h2,.deskHead .formactions,.modelCard .formactions{margin:0}
+.deskHead .eyebrow,.kind{color:var(--brand);letter-spacing:.08em;font-size:11px;text-transform:uppercase;font-weight:700}
+.flowbar{border:1px solid var(--line);border-radius:14px;background:var(--surface);margin:16px 0 24px;gap:0;padding:6px}
+.flowbar button{display:flex;flex:1;align-items:center;gap:10px;justify-content:flex-start;color:var(--ink);background:transparent;border:0;white-space:nowrap;padding:11px}
+.flowbar button:hover{background:var(--surface-2)}
+.flowbar b,.kind{background:var(--wash);border-radius:6px;color:var(--brand);padding:4px 7px}
+.flowbar span{color:var(--muted)}
+.deskFilters{margin-bottom:14px}
+.deskFilters input{flex:2 1 220px}
+.deskFilters select{flex:1 1 150px}
+#modelHubCatalog{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,335px),1fr));gap:16px;margin-bottom:22px}
+.modelCard{display:flex;flex-direction:column;background:var(--surface);border:1px solid var(--line);border-radius:15px;padding:19px;min-width:0;overflow-wrap:anywhere;box-shadow:0 2px 4px #14254605}
+.modelCard:hover{border-color:var(--brand)}
+.modelCard h2{margin:0;font-size:19px;letter-spacing:-.025em}
+.pathList{margin:15px 0;flex:1}
+.pathList>div{display:grid;grid-template-columns:35% 1fr;align-items:baseline;gap:12px;border-top:1px solid var(--line);padding:10px 0;font-size:13px}
+.pathList span,.modelCard small{color:var(--muted)}
+.modelCard .formactions{margin-top:14px;gap:6px}
+.modelCard button,#opChoices button,#testPath button{font-size:12px!important;min-height:32px;padding:6px 10px}
+#compositionDialog,#linkDialog,#connectionDialog{padding:22px;border:1px solid var(--line);background:var(--surface);color:var(--ink);border-radius:16px;overflow:auto;max-height:92dvh;overflow-wrap:anywhere}
+#compositionDialog{width:min(860px,96vw)}
+#compositionDialog .editorform,#inlineConnection,#inlineKey,#playgroundForm{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;padding:0;border:0}
+#compositionDialog .dialoghead{position:static}
+#compositionDialog .deskHead{margin:0}
+#compositionDialog .composition-endpoint{background:var(--surface-2);padding:14px;border-radius:12px}
+#compositionDialog .composition-source-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+#compositionDialog .composition-endpoint>.formactions{gap:6px}
+#compositionDialog .composition-endpoint>.formactions button{padding:6px 9px;min-height:31px}
+#compositionDialog :is(details,label,fieldset),#playgroundForm>*{min-width:0}
+#linkDialog{width:min(590px,95vw)}
+#linkList .deskHead{padding:14px 0;border-top:1px solid var(--line);margin:0}
+#linkList .deskHead div{flex:1}
+#linkList small,#testPath small{display:block;overflow-wrap:anywhere;flex:1 0 100%}
+#inlineSecret{display:block;user-select:all;color:var(--brand)}
+#inlineKey,#inlineSecret{margin-top:10px}
+#page-playground .wideform{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;background:none;border:0;padding:0;align-items:start}
+#playgroundForm,#page-playground .wideform>.profiledata{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:18px;min-width:0}
+#playgroundForm .deskHead{margin:0}
+#playgroundResult{white-space:normal;overflow-wrap:anywhere;font:14px/1.65 system-ui;max-height:none}
+.replyText{margin-block:12px;white-space:pre-wrap;font-size:16px}
+#cloudDiscoveredModels li{display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin:6px 0}
+#cloudDiscoveredModels li button:first-child{flex:1;overflow-wrap:anywhere}
+@media(min-width:901px){body .scopebar{margin-left:238px}body.sidebar-collapsed .scopebar{margin-left:60px}}
+@media(max-width:1120px){#page-playground .wideform{grid-template-columns:minmax(0,1fr)}.flowbar button{flex:1 1 44%}}
+@media(max-width:650px){#compositionDialog .composition-source-grid,.playground-basics{grid-template-columns:minmax(0,1fr)}.flowbar button{font-size:12px!important;gap:5px;padding:6px}.flowbar span{display:none}.deskFilters select{width:100%;flex:1 1 100%}#compositionDialog,#linkDialog,#connectionDialog{padding:14px}#playgroundForm{padding:12px}.deskHead{gap:7px}.modelCard{padding:14px}}

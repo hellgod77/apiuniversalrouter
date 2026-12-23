@@ -50,10 +50,13 @@ class LocalAudio:
         self.process = None
         self.installing = False
         self.install_error = ""
+        self.speech_jobs = {}
+        self.speech_purge_at = 0
         self._device_cache = None
         self._device_lock = threading.Lock()
         atexit.register(self.close)
         self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "speech-results").mkdir(exist_ok=True,mode=0o700)
         for name in ("jobs","voices","cache","tmp"): (self.root / name).mkdir(exist_ok=True)
 
     def values(self):
@@ -202,11 +205,13 @@ class LocalAudio:
             self.process = None
         finally: self.lock.release()
 
-    def call(self, job):
+    def call(self, job, on_progress=None):
         if self.installing: raise HTTPException(503, "The local audio engine is being installed. Please retry after installation completes.")
         if not self.installed(): raise HTTPException(503, "Install the local audio engine in Local audio first.")
         if job.get("engine")=="pocket" and not self.packages().get("pocket"):
             raise HTTPException(503, "Install optional Pocket TTS in Local audio first.")
+        if on_progress:
+            on_progress("queued_audio_worker")
         if not self.lock.acquire(timeout=self.values()["worker_timeout_seconds"]):
             raise HTTPException(503, "The local audio queue is full. No remote request was submitted.")
         try:
@@ -223,6 +228,10 @@ class LocalAudio:
                 while True:
                     line = process.stdout.readline()
                     if not line: raise HTTPException(504, "Local audio worker stopped or exceeded its deadline; no remote inference was submitted.")
+                    if line.startswith("4MY_PROGRESS ") and on_progress:
+                        phase = line.removeprefix("4MY_PROGRESS ").strip()
+                        if phase in {"recognizing_speech", "transcribing_voice_reference", "loading_voice", "synthesizing_speech"}:
+                            on_progress(phase)
                     if line.startswith("4MY_RESULT "): break
                 value = json.loads(line[11:])
                 if not value.get("ok"): raise HTTPException(502, value.get("error", "Local audio failed"))
@@ -273,11 +282,11 @@ class LocalAudio:
             return await request.form()
         except ValueError: raise HTTPException(400,"Malformed audio request.")
 
-    async def maybe_handle(self, request, kind, owner=None, model_override=None):
+    async def maybe_handle(self, request, kind, owner=None, model_override=None, parsed_data=None):
         uid = owner if owner is not None else self.authenticate(request, False)
         values = self.values()
-        if not values["enabled"]: raise HTTPException(503, "Local audio is disabled. Enable audio at the top of Local inference → Audio engines.")
-        data = await self.read_data(request)
+        if not values["enabled"]: raise HTTPException(503, "Local audio is disabled. Enable audio in Local inference → Engine settings.")
+        data = parsed_data if parsed_data is not None else await self.read_data(request)
         default = values["stt_model"] if kind=="transcribe" else values["tts_model"]
         requested = str(model_override or data.get("model") or default)
         if owner is None and hasattr(self,"authorize_model"):
@@ -317,6 +326,9 @@ class LocalAudio:
                       **{k:str(data[k]) for k in ("voice","input","language","response_format","speed") if k in data}}
             request_id = self.audit(request_id, uid, model, kind, "started", evidence, request) or request_id
             request.state.tank_request_id = request_id
+        def progress(phase):
+            if self.audit:
+                self.audit(request_id,uid,model,kind,"progress",{"phase":phase},request)
         try:
             with tempfile.TemporaryDirectory(prefix="request-",dir=self.root/"jobs") as temporary:
                 directory=Path(temporary)
@@ -334,7 +346,7 @@ class LocalAudio:
                     with wave.open(str(wav), "rb") as audio_file:
                         audio_duration = round(audio_file.getnframes()/audio_file.getframerate(), 3)
                     phase_started=time.perf_counter()
-                    result=await run_in_threadpool(self.call,{"operation":"transcribe","path":str(wav),"language":str(data.get("language") or values["stt_language"])})
+                    result=await run_in_threadpool(self.call,{"operation":"transcribe","path":str(wav),"language":str(data.get("language") or values["stt_language"])},progress)
                     timings_ms["worker"] = round((time.perf_counter()-phase_started)*1000, 2)
                     response_format=str(data.get("response_format") or "json")
                     if response_format == "text": response=PlainTextResponse(result["text"])
@@ -372,12 +384,13 @@ class LocalAudio:
                     if job["device"]=="cuda" and not (await run_in_threadpool(self.device_options))["pocket_nvidia_available"]:
                         raise HTTPException(422,"NVIDIA is unavailable in this speech runtime. Select CPU.")
                     phase_started=time.perf_counter()
-                    info=await run_in_threadpool(self.call,job)
+                    info=await run_in_threadpool(self.call,job,progress)
                     timings_ms["worker"] = round((time.perf_counter()-phase_started)*1000, 2)
                     output_format=str(data.get("response_format") or "mp3").lower()
                     output=directory/"speech.wav"; mime="audio/wav"
                     formats={"mp3":("libmp3lame","audio/mpeg"),"flac":("flac","audio/flac"),"opus":("libopus","audio/ogg"),"aac":("aac","audio/aac")}
                     phase_started=time.perf_counter()
+                    progress("encoding_audio")
                     if output_format=="pcm":
                         import wave
                         with wave.open(str(output),"rb") as wav_file: raw=wav_file.readframes(wav_file.getnframes())
@@ -415,8 +428,112 @@ class LocalAudio:
             if self.audit: self.audit(request_id,uid,model,kind,"failed",{"error":str(exc),"http_status":getattr(exc,"status_code",500)},request)
             raise exc
 
+    def purge_speech_jobs(self):
+        cutoff = time.monotonic() - 3600
+        for ident, job in list(self.speech_jobs.items()):
+            if job["state"] != "running" and job["updated"] < cutoff:
+                self.speech_jobs.pop(ident)
+                (self.root / "speech-results" / (ident + ".enc")).unlink(missing_ok=True)
+        # Old encrypted files from a prior process have no active owner/job.
+        if time.monotonic() - self.speech_purge_at < 300:
+            return
+        self.speech_purge_at = time.monotonic()
+        for path in (self.root / "speech-results").glob("*.enc"):
+            if path.stem not in self.speech_jobs and path.stat().st_mtime < time.time() - 3600:
+                path.unlink(missing_ok=True)
+
+    async def synthesize_background(self, request, owner, data, ident, job):
+        try:
+            response = await self.maybe_handle(request, "speech", owner=owner, parsed_data=data)
+            if response is None:
+                raise HTTPException(422,"Select a local speech model.")
+            if response.status_code >= 400:
+                raise HTTPException(response.status_code,"The speech engine could not prepare audio.")
+            raw = getattr(response, "body", None)
+            if raw is None:
+                pieces, total = [], 0
+                async for piece in response.body_iterator:
+                    total += len(piece)
+                    if total > 32*1024*1024:
+                        raise HTTPException(413,"Speech output exceeded the 32 MB preview limit.")
+                    pieces.append(piece)
+                raw = b"".join(pieces)
+            if not raw or len(raw) > 32*1024*1024:
+                raise HTTPException(413,"Speech output was empty or exceeded the 32 MB preview limit.")
+            path = self.root / "speech-results" / (ident + ".enc")
+            await run_in_threadpool(path.write_bytes, self.encrypt(raw))
+            job.update(state="complete", media_type=response.media_type or "audio/wav",
+                       disposition=response.headers.get("content-disposition") or "inline", updated=time.monotonic())
+            trace = getattr(request.state,"tank_request_id","")
+            if trace and self.audit:
+                self.audit(trace,owner,str(data.get("model") or ""),"speech","result_ready",{},request)
+        except Exception as error:
+            message = getattr(error,"detail",None) or str(error)
+            job.update(state="failed",error=str(message),updated=time.monotonic())
+        finally:
+            job["request_id"] = getattr(request.state,"tank_request_id","")
+            job.pop("request",None)
+            job.pop("task",None)
+
+    async def start_speech_job(self, request):
+        owner = self.authenticate(request, False)
+        if not self.values()["enabled"]:
+            raise HTTPException(503,"Local audio is disabled.")
+        data = await self.read_data(request)
+        if not isinstance(data,dict):
+            raise HTTPException(422,"Speech preview requires a JSON request.")
+        model = str(data.get("model") or self.values()["tts_model"])
+        if hasattr(self,"authorize_model"):
+            self.authorize_model(request,model)
+        if self.values()["max_text_chars"] < len(str(data.get("input") or "")):
+            raise HTTPException(422,"Speech text exceeds the configured limit.")
+        self.purge_speech_jobs()
+        running = [job for job in self.speech_jobs.values() if job["state"]=="running"]
+        if len(running)>=3 or any(job["owner"]==owner for job in running):
+            raise HTTPException(429,"Wait for the current speech preview to finish.")
+        if len(self.speech_jobs)>=36:
+            raise HTTPException(429,"The speech preview store is full. Try again after older previews expire.")
+        if sum(job["owner"]==owner for job in self.speech_jobs.values())>=12:
+            raise HTTPException(429,"The recent speech preview limit is reached. Try again after older previews expire.")
+        ident = uuid.uuid4().hex
+        background_request = Request({**request.scope, "state":dict(request.scope.get("state", {}))})
+        job = {"owner":owner,"state":"running","updated":time.monotonic(),"request":background_request}
+        self.speech_jobs[ident]=job
+        job["task"]=asyncio.create_task(self.synthesize_background(background_request,owner,data,ident,job))
+        return JSONResponse({"job_id":ident,"state":"running"},status_code=202)
+
+    async def speech_job(self, request, ident, download=False):
+        owner = self.authenticate(request,False)
+        self.purge_speech_jobs()
+        job=self.speech_jobs.get(ident)
+        if not job or job["owner"]!=owner:
+            raise HTTPException(404,"Speech preview expired or the router restarted.")
+        pending = job.get("request")
+        trace = job.get("request_id") or (getattr(pending.state,"tank_request_id","") if pending else "")
+        if download and job["state"]=="complete":
+            path=self.root/"speech-results"/(ident+".enc")
+            raw=await run_in_threadpool(lambda: self.decrypt(path.read_bytes()))
+            if trace:
+                request.state.tank_media_parent_id=trace
+            return Response(raw,media_type=job["media_type"],headers={
+                "Content-Disposition":job["disposition"],"Cache-Control":"no-store",
+                **({"X-Request-ID":trace} if trace else {}),
+            })
+        return JSONResponse({"state":job["state"],"request_id":trace,"error":job.get("error","")},headers={"Cache-Control":"no-store"})
+
+    async def speech_by_request(self, request, request_id):
+        owner = self.authenticate(request,False)
+        self.purge_speech_jobs()
+        for ident,job in self.speech_jobs.items():
+            if job["owner"]==owner and job["state"]=="complete" and job.get("request_id")==request_id:
+                return await self.speech_job(request,ident,download=True)
+        raise HTTPException(404,"This preview is unavailable or expired.")
+
     def install_routes(self, app):
         self.gateway.install_routes(app)
+        @app.get("/api/local-audio/speech/requests/{request_id}")
+        async def get_speech_by_request(request_id: str, request: Request):
+            return await self.speech_by_request(request,request_id)
         @app.get("/api/local-audio")
         async def status(request: Request):
             return self.public(self.authenticate(request,False))
@@ -552,6 +669,14 @@ class LocalAudio:
             result=await self.maybe_handle(request,"transcribe")
             if result is None: raise HTTPException(422,"Select a local transcription model from /v1/models.")
             return result
+        @app.post("/api/local-audio/speech/jobs")
+        async def submit_speech_job(request: Request):
+            return await self.start_speech_job(request)
+
+        @app.get("/api/local-audio/speech/jobs/{job_id}")
+        async def get_speech_job(job_id: str, request: Request, download: bool = False):
+            return await self.speech_job(request,job_id,download)
+
         @app.post("/api/local-audio/speech")
         async def speak(request: Request):
             result=await self.maybe_handle(request,"speech")
