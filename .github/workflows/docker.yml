@@ -32,3 +32,15 @@ jobs:
           : > stack.env
           docker compose -f portainer.yaml up --wait --wait-timeout 150
           curl -fsS http://127.0.0.1:18766/health
+          docker compose -f portainer.yaml exec -T router test -s /data/router/docs/agent.md
+          gzip -2 -c "$RUNNER_TEMP/router.tar" > 4my-model-router-15.6.3-r5.20.26-linux-amd64.tar.gz
+      - name: Keep private Portainer download for seven days
+        uses: actions/upload-artifact@v4
+        with:
+          name: router-portainer-linux-amd64
+          compression-level: 0
+          retention-days: 7
+          path: |
+            4my-model-router-15.6.3-r5.20.26-linux-amd64.tar.gz
+            portainer.yaml
+            RELEASE-15.6.3-r5.20.26.md

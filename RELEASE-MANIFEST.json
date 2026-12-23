@@ -1,7 +1,7 @@
 {
   "release": "15.6.3-r5.20.26",
   "sha256": {
-    ".dockerignore": "6fb89a302a7938c7be0155b2857a322ae910f042b332c33884b885d50505ff51",
+    ".dockerignore": "a073bf37e11885095317544d50b4ada44ab7750179d11bc1b3e52e68c0d4ba3e",
     ".env.example": "a425b38f9504c46edc4e5463e4beafcb0e2b7565be6d0d717cfdb437264ac06f",
     ".gitattributes": "705fd4d6451a31d36b3df7de96f83f30ac976c9b4a6d1e51671d8e2f33e2d0da",
     ".gitignore": "4c3ae2836c3e2284e8974ba038244a84f6d8a2e3ac3ff405ef1e5d729789f437",
@@ -42,7 +42,7 @@
     "RELEASE-15.6.3-r5.20.23.md": "17f7ddd07579b5e2bddc43ec983d80a4b80e6228e22a8ce81c4a44fd2a833489",
     "RELEASE-15.6.3-r5.20.24.md": "87ee2367488a29112fd9197f4b62b830eb724160edbaac819ea9ba1dc18ac982",
     "RELEASE-15.6.3-r5.20.25.md": "c198dff44bfc04ffa21c60cc6c51c6b75c693bce2f02cfd799cea5947b43387c",
-    "RELEASE-15.6.3-r5.20.26.md": "2e13bfd4cd4a71c5e3101be9bc6546ba0e53f854dd7d67a3ffdaab5ce9761e69",
+    "RELEASE-15.6.3-r5.20.26.md": "a15b73f062ac9a1fba225bdeda85b14b779ba0d3cedb0f02b5e00504b95e81b2",
     "RELEASE-15.6.3-r5.20.3.md": "eb605240f370ba1d57dc9878cfaf466f93606fe50fc4a24236b4aebf7eeffdb1",
     "RELEASE-15.6.3-r5.20.4.md": "dd42ed88912345ac0bcb9a10014d276e0b01c3c1d70b6035f29aaadc11488e05",
     "RELEASE-15.6.3-r5.20.5.md": "67932b07e0a624f1a85f0cc5a82cd5104a0e495c5badd305da554527027515eb",

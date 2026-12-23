@@ -5,6 +5,8 @@
 !RELEASE.json
 !RELEASE-MANIFEST.json
 !UPDATE-PUBLIC.pem
+!docs/
+!docs/*.md
 !docker/
 !docker/requirements.txt
 !docker/*.py

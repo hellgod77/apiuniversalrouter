@@ -26,6 +26,8 @@ Choose **Stacks → Add stack → Repository** on a Docker Standalone endpoint w
 
 Use the same admin variable and private networking as above. The first build needs internet access to Docker Hub and PyPI. Leave automatic updates off during testing. Use the import method if your Portainer installation cannot build images from Git. Use one deployment method at a time. For a fork, change the URL and reference accordingly.
 
+Each successful Docker smoke test on the test branch also saves a private router-portainer-linux-amd64 artifact for seven days. Extract the outer ZIP in place to get the stack file and compressed image. Leave the image compressed.
+
 ## Local checkout or flat ZIP
 
 Extract the source ZIP directly into the selected directory. With Docker Desktop in Linux container mode or Docker Engine and Compose v2.24+ installed, optionally copy .env.example to .env, set TANK_ADMIN_PASSWORD and run `docker compose up --build -d --wait`. On Windows you can run Start-Router.cmd. Open http://127.0.0.1:18766 on that computer. If using the local browser setup without a password, create the first administrator in the browser while bound to loopback. Stop with `docker compose down` or Stop-Router.cmd. Keep the named volume.
