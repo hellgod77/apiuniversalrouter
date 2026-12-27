@@ -6,7 +6,7 @@ from fastapi import HTTPException,Request
 
 class LocalAIManager:
     VERSION='v4.12.1'
-    UNIT='tank-localai-8766.service'
+    UNIT='tank16-localai.service'
     def __init__(self,control):
         self.control=control
         self.root=Path(os.environ.get('TANK_LOCALAI_ROOT') or '/var/lib/4my-model-router-v15.6.3/localai')

@@ -10,8 +10,202 @@
 @media(max-width:600px){.audio-panel .form-grid{grid-template-columns:1fr}.audio-panel .audio-tabs button{flex:1 0 40%}.audio-panel .section-heading h1{font-size:1.45rem}}
 
 .audio-panel .audio-section-head{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap}.audio-panel .audio-section-head h1{margin:.15rem 0}.audio-panel .audio-section-head button{flex:0 0 auto}
-[data-audio-panel="settings"] .audio-backend-form {display:grid;grid-template-columns:1fr 1fr;gap:10px;align-items:end}
-.audio-backend-form>strong {grid-column:1/-1}
-.audio-backend-form label {display:grid;gap:5px}
-.audio-backend-form button {grid-column:1/-1;justify-self:start}
-@media(max-width:600px) {.audio-backend-form {grid-template-columns:1fr!important}.audio-backend-form>* {grid-column:1!important}.audio-backend-form button {width:100%}}
+
+/* Shared layout for the router console and the three audio views. */
+:root {--rail:222px;--ui-accent:var(--accent,#197260);--tint:color-mix(in srgb,var(--ui-accent) 10%,var(--surface))}
+:root[data-theme=dark] {--paper:#090f19;--surface:#101a28;--surface-2:#162335;--ink:#ecf3fa;--muted:#a6b7ca;--line:#27394e;--line-strong:#47627e;--ui-accent:#5ce3cd}
+:root[data-theme=blue] {--ink:#182e49;--muted:#536880;--line:#cbd8e6;--surface:#fff;--surface-2:#edf3fa;--paper:#f1f5fb}
+body {font-family:Inter,"Segoe UI",system-ui,sans-serif;letter-spacing:0;color:var(--ink);background:var(--paper)}
+#primaryTabs button[hidden], .appmain [hidden], .sidebar-account [hidden] {display:none!important}
+#primaryTabs button {display:flex;align-items:center;gap:11px;line-height:1.3;min-height:41px;letter-spacing:.003em;font-weight:550!important}
+#primaryTabs button.active {color:var(--ui-accent);background:var(--tint);border-color:transparent;box-shadow:inset 3px 0 var(--ui-accent)}
+#primaryTabs button svg {width:18px;height:18px;flex:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;fill:none}
+#primaryTabs {gap:4px;max-width:100%;border-bottom:0}
+#primaryTabs button[data-page=models],#primaryTabs button[data-page=logs] {margin-top:14px}
+.topbar .brandmark {border-radius:9px}
+.topbar .brand strong {font-size:14px}
+.topbar .brand small {letter-spacing:.02em}
+.topbar .accountbar {gap:7px}
+#activityToggle {width:auto;min-width:78px;padding:0 10px;display:inline-flex;justify-content:center;gap:6px}
+#activityToggle[hidden] {display:none}
+#activityToggle.has-running-tasks {color:var(--ui-accent);border-color:var(--ui-accent)}
+#activityToggle.has-running-tasks .task-activity-dot {background:var(--ui-accent);animation:taskPulse 1.5s ease-in-out infinite}
+@keyframes taskPulse {50%{opacity:.32}}
+#activityPopover {right:0;max-width:calc(100vw - 24px)}
+#activityPopover .activity-row.running::before {content:"";height:3px;border-radius:10px;background:linear-gradient(90deg,transparent,var(--ui-accent),transparent);background-size:180% 100%;animation:taskSweep 1.3s linear infinite}
+@keyframes taskSweep {from{background-position:160%}to{background-position:-60%}}
+@media(prefers-reduced-motion:reduce){#activityPopover .activity-row.running::before,#activityToggle.has-running-tasks .task-activity-dot {animation:none}}
+.appmain .pagepanel {min-width:0;max-width:1520px;margin-inline:auto;padding:0 0 68px}
+.appmain .pageheading,.appmain .sectionhead,.appmain .subsectionhead {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;min-width:0}
+.appmain .pageheading {margin-bottom:16px;padding:0 0 2px;border:0}
+.appmain .pageheading h1,.appmain .sectionhead h1 {font-size:clamp(21px,2vw,27px)!important;line-height:1.24;letter-spacing:-.035em;margin:0}
+.appmain .eyebrow {font-size:10px!important;letter-spacing:.1em}
+.appmain .pageheading .eyebrow {display:none}
+.appmain .workcontent,.appmain .workpanel,.appmain .editorlayout,.appmain .formactions,.appmain .listrow,.appmain .profiledata,.appmain .secondarynav {min-width:0;max-width:100%}
+.appmain .pageheading>.secondarynav {flex-basis:100%}
+.appmain .secondarynav {display:flex;gap:5px;flex-wrap:wrap;padding-bottom:10px;border-bottom:1px solid var(--line)}
+.appmain .secondarynav button {background:transparent;border:1px solid transparent;color:var(--muted);min-height:35px;padding:6px 12px!important;line-height:1.3}
+.appmain .secondarynav button:hover {border-color:var(--line-strong);color:var(--ink)}
+.appmain .secondarynav button.active {color:var(--ui-accent);background:var(--tint);border-color:color-mix(in srgb,var(--ui-accent) 28%,var(--surface))}
+.appmain .workpanel {padding-top:14px}
+.appmain .workpanel>.sectionhead {margin-bottom:14px}
+.appmain :is(label,button,a,p,h1,h2,h3,summary,code,strong,small,.actions,.listrow>div) {min-width:0;overflow-wrap:anywhere}
+.appmain .listrow .actions {display:flex;flex-wrap:wrap;gap:6px}
+.appmain .listrow .actions button {min-height:32px;white-space:normal}
+.appmain .editorform input[type=checkbox],.appmain .audio-panel input[type=checkbox] {width:17px!important;height:17px!important;min-height:17px;flex:none;accent-color:var(--ui-accent);margin:0}
+.appmain .editorform,.appmain .profiledata {min-width:0;max-width:100%}
+.appmain .profiledata:has(.listtable) {overflow:visible}
+.appmain button {max-width:100%}
+.appmain :is(input:not([type=checkbox]),textarea,select) {min-width:0;max-width:100%;background:var(--surface);color:var(--ink);border-color:var(--line-strong)}
+.appmain :is(button,input,select,textarea):focus-visible {outline:2px solid var(--ui-accent);outline-offset:2px}
+.appmain .editorlayout,.appmain .editorlayout.wideform {grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:start}
+.appmain .formhint {line-height:1.48}
+.appmain .inline-actions {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#page-models .model-hub-actions {margin-bottom:16px}
+#globalCatalogPanel {margin-bottom:18px}
+#page-cloud .listrow {grid-template-columns: minmax(0,1.1fr) minmax(0,1fr) minmax(0,.94fr)}
+#page-cloud .listrow .actions {justify-content:flex-end}
+#page-cloud .listrow small,#page-models .listrow small {line-height:1.5}
+#page-logs .listrow:hover,#modelHubCatalog .listrow:hover {background:var(--tint)}
+#page-playground [data-studio-panel] {margin-top:16px}
+#playgroundForm .playground-basics {grid-column:1/-1;align-items:start}
+#page-playground .playground-basics>label {min-width:0}
+#page-playground .result {max-width:100%;overflow-wrap:anywhere}
+#page-playground .result audio {width:100%}
+#engineSummary {margin:5px 0 0;font-size:13px}
+.engine-grid {display:grid;gap:15px;grid-template-columns:repeat(auto-fill,minmax(min(100%,330px),1fr))}
+.engine-tile,.studio-sheet,.audio-panel .audio-card {background:var(--surface);border:1px solid var(--line);border-radius:13px;padding:18px;min-width:0;box-shadow:0 2px 5px rgba(10,20,40,.03)}
+.engine-tile {display:flex;flex-direction:column;gap:12px}
+.engine-tile header {display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.engine-tile h3 {margin:0;font-size:16px;line-height:1.5;letter-spacing:-.012em}
+.engine-tile p,.studio-sheet p {font-size:13px;color:var(--muted);line-height:1.5;margin:0}
+.engine-tile .inline-actions {margin-top:auto;padding-top:8px}
+.engine-tile .badge {border-radius:12px;font-size:11px;padding:4px 8px}
+#engineFeedback:not(:empty),.studio-status:not(:empty),#libraryFeedback {color:var(--ink);background:var(--tint);border-radius:8px;padding:9px 12px;margin:12px 0}
+#engineInstallLog pre {white-space:pre-wrap;overflow-wrap:anywhere}
+.studio-sheet {display:grid;gap:16px;align-content:start}
+.studio-sheet h2,.studio-sheet h3 {margin:0}
+.studio-sheet>.studio-status:empty,.studio-sheet>p:empty {display:none}
+.studio-sheet>.form-grid {margin:0}
+.studio-sheet>button,.studio-sheet>form>button {justify-self:start}
+.studio-sheet label {display:grid;gap:6px;min-width:0;font-weight:600}
+.studio-sheet label:has(input[type=checkbox]) {display:flex;align-items:center;gap:8px}
+.studio-sheet .form-grid:has([data-save-sample]) {align-items:end}
+#page-playground .studio-sheet .save-output {align-self:center}
+.studio-sheet .audio-cards {margin:0}
+.studio-sheet .audio-card {box-shadow:none;border-radius:9px;background:var(--surface-2);padding:12px}
+.studio-sheet .audio-card code {white-space:normal;background:transparent;font-size:12px;overflow-wrap:anywhere}
+.audio-panel .audio-card .inline-actions {margin-top:auto}
+.audio-panel audio {display:block;margin:8px 0 12px}
+.audio-panel .audio-card p {white-space:pre-wrap;overflow-wrap:anywhere}
+.studio-tools,.studio-split {display:grid;grid-template-columns: minmax(0,1.4fr) minmax(0,1fr);gap:16px;align-items:start}
+.studio-tools {grid-template-columns: minmax(0,1fr) minmax(140px,25%);margin:15px 0}
+.download-output {display:inline-flex;align-items:center;min-height:36px;padding:6px 12px;background:var(--tint);border:1px solid var(--line);border-radius:8px;font-weight:600;color:var(--ui-accent);text-decoration:none}
+#decisionForm [data-decision-choice],#decisionForm [data-decision-validation],#decisionRules {display:grid;gap:12px}
+#decisionForm [data-decision-choice]>button {justify-self:start}
+.decision-rule {display:grid;grid-template-columns:repeat(3,minmax(0,1fr)) auto;gap:6px;align-items:center}
+#decisionResult {padding:15px;border-radius:10px;background:var(--tint);font-size:16px;font-weight:600;overflow-wrap:anywhere}
+@media(min-width:901px) {
+  .sidebar {width:var(--rail);padding:18px 10px}
+  .appmain {margin-left:var(--rail)!important;width:calc(100% - var(--rail))!important;padding:24px clamp(16px,2.25vw,40px)!important}
+  body.sidebar-collapsed .sidebar {padding-inline:6px;width:60px}
+  body.sidebar-collapsed .appmain {margin-left:60px!important;width:calc(100% - 60px)!important}
+  body.sidebar-collapsed #primaryTabs button[data-page] {font-size:0!important;padding:5px;gap:0}
+  body.sidebar-collapsed #primaryTabs button[data-page]::before {display:none}
+  body.sidebar-collapsed .sidebar-account #activeUser {display:none}
+  body.sidebar-collapsed .sidebar-account button {font-size:10px!important;white-space:normal;padding:4px}
+}
+@media(max-width:1170px) {
+  .appmain .editorlayout,.appmain .editorlayout.wideform,.studio-split {grid-template-columns:minmax(0,1fr)}
+  #page-cloud .listrow {grid-template-columns:repeat(2,minmax(0,1fr))}
+  #page-cloud .listrow>.actions {grid-column:1/-1;justify-content:flex-start}
+}
+@media(max-width:900px) {
+  .appmain {padding:16px!important}
+  .sidebar {max-width:88vw}
+  .topbar .accountbar {gap:5px}
+  .appmain .secondarynav button {flex:0 1 auto;white-space:normal}
+  .appmain .pageheading {gap:8px}
+}
+@media(max-width:600px) {
+  .appmain {padding:12px!important}
+  .topbar .brandmark {display:none}
+  .topbar .brand small {font-size:10px;white-space:nowrap;overflow:hidden;max-width:122px;text-overflow:ellipsis}
+  .topbar .brand strong {font-size:12px;line-height:1.25;white-space:normal}
+  .topbar {gap:6px;grid-template-columns:auto minmax(0,1fr) auto}
+  .topbar button.iconbutton {min-width:32px;width:32px;height:36px}
+  #activityToggle {min-width:60px;padding:0 5px}
+  #activityToggle span {font-size:11px}
+  #primaryTabs button {min-height:44px}
+  .appmain .secondarynav {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+  .appmain .secondarynav button {min-height:41px;flex:auto;padding:6px!important}
+  .studio-sheet,.engine-tile {padding:14px}
+  .studio-tools,.decision-rule,#page-cloud .listrow,.appmain .listrow {grid-template-columns:minmax(0,1fr)}
+  .decision-rule {border-bottom:1px solid var(--line);padding-bottom:10px}
+  .studio-sheet button,.engine-tile button {min-height:41px}
+  .appmain .editorform,.appmain .profiledata {padding:12px}
+  .appmain .playground-basics,.appmain .formactions,.appmain .editorform {grid-template-columns:minmax(0,1fr)}
+  .appmain .formactions {flex-wrap:wrap}
+  #askInternalAI {right:12px;bottom:12px}
+}
+
+/* Keep the navigation button, title and task counter on the same line. */
+@media(max-width:900px) {
+  .topbar .brand {grid-column:2;grid-row:1;justify-self:start}
+  .topbar .accountbar {grid-column:3;grid-row:1;justify-self:end}
+  .topbar #sidebarToggle {grid-column:1;grid-row:1}
+  .topbar #activityToggle>span {display:inline-block;overflow:visible;color:inherit}
+  .topbar #activityToggle {width:auto;min-width:64px;gap:4px}
+  .topbar #activityToggle .task-activity-dot {width:6px;height:6px}
+  .topbar .brand span {min-width:0;max-width:100%}
+  .topbar .brand {max-width:100%}
+  .topbar .brand small {max-width:100%}
+  .appmain .pagepanel {padding-bottom:72px}
+}
+@media(max-width:360px) {
+  .topbar .brand strong {font-size:11px}
+  .topbar .accountbar {gap:3px}
+  .topbar #activityToggle .task-activity-dot {display:none}
+}
+
+.engine-resume {display:block;color:var(--muted);font-size:12px;line-height:1.45;margin-top:12px}
+.appmain #page-local-inference {background:transparent}
+@media(max-width:600px) {
+  #page-local-inference .pageheading {align-items:start;text-align:left;justify-content:start}
+  #page-local-inference .pageheading .inline-actions {justify-content:start}
+  #page-local-inference .secondarynav {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:3px}
+  #page-local-inference .secondarynav button {padding:6px 3px!important;font-size:12px}
+  #page-local-inference .engine-tile {box-shadow:none}
+  .topbar .brand small {font-size:10px}
+  #askInternalAI {width:44px;height:44px;min-width:44px;max-width:44px;padding:0!important;border-radius:50%!important;right:12px;bottom:max(12px,env(safe-area-inset-bottom))}
+  #askInternalAI > span {display:none!important}
+  #askInternalAI[hidden] {display:none}
+}
+
+#askInternalAI:not([hidden]) {display:inline-flex;align-items:center;justify-content:center;gap:6px}
+#askInternalAI > svg {width:18px;height:18px;flex:none;pointer-events:none}
+
+.group-actions {display:flex;gap:9px;flex-wrap:wrap;align-items:center;margin:8px 0}
+dialog.permissions {width:min(680px,96vw)!important;max-height:92dvh;overflow:auto;box-sizing:border-box}
+.permissions .editorform {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.permissions .wide,#newRouterKeyForm .wide {grid-column:1/-1;min-width:0}
+.permissions .model-picker {overflow:auto;max-height:min(32vh,330px);border:1px solid var(--line);border-radius:9px;padding:6px}
+.permissions fieldset,#newRouterKeyForm fieldset {border:1px solid var(--line);border-radius:9px;padding:12px;min-width:0}
+.permissions .checkline,#newRouterKeyForm .checkline {display:flex;flex-direction:row;align-items:center;gap:8px;padding:8px 6px;overflow-wrap:anywhere;min-width:0}
+.permissions .checkline:hover,#newRouterKeyForm .checkline:hover {background:var(--tint)}
+.permissions input[type=checkbox],#newRouterKeyForm input[type=checkbox] {width:17px!important;height:17px!important;min-height:17px!important;flex:none;margin:0}
+.permissions label,.permissions select,.permissions input {min-width:0;max-width:100%}
+.permissions [role=status]:empty {display:none}
+@media(max-width:600px){
+  .permissions .editorform {grid-template-columns:minmax(0,1fr)}
+  .permissions .checkline,#newRouterKeyForm .checkline {min-height:42px}
+  .permissions .dialoghead {position:sticky;top:0;background:var(--surface);z-index:2}
+}
+
+#groupEditor .group-actions:last-child {position:sticky;bottom:0;z-index:1;background:var(--surface);padding:8px 0}
+
+#compositionDialog {width:min(960px,96vw);max-height:92dvh;overflow:auto}
+#compositionRows .composition-source-grid:not([hidden]){display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:12px;align-items:end}
+#compositionRows :is(label,select,input,details,summary){min-width:0;max-width:100%;overflow-wrap:anywhere}
+#compositionRows [role=status]{grid-column:1/-1}
+.catalog-footer{display:flex;flex-wrap:wrap;gap:6px}

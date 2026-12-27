@@ -15,3 +15,4 @@ sqlalchemy>=2.0
 wavespeed>=1.0
 
 regex>=2024.5
+psycopg[binary]>=3.2,<4

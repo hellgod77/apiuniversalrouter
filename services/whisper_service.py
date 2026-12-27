@@ -22,7 +22,7 @@ from starlette.concurrency import run_in_threadpool
 import ctranslate2
 
 
-VERSION = "4my-whisper-v15.36"
+VERSION = "4my-whisper-v15.6.3-r5.20.15"
 PORT = int(os.environ.get("TANK_WHISPER_PORT", "5051"))
 HOST = os.environ.get("TANK_WHISPER_HOST", "127.0.0.1").strip() or "127.0.0.1"
 MODEL_NAME = os.environ.get("TANK_WHISPER_MODEL", "small.en").strip() or "small.en"
@@ -39,12 +39,15 @@ _inference_lock = threading.Lock()
 
 
 def hardware():
+    cuda_error = ""
     try:
         count = ctranslate2.get_cuda_device_count()
         types = sorted(ctranslate2.get_supported_compute_types("cuda")) if count else []
-    except Exception:
+    except Exception as exc:
         count, types = 0, []
+        cuda_error = str(exc)[:240]
     return {"nvidia_available": bool(count and types), "nvidia_devices": count,
+            "cuda_diagnostic":cuda_error or ("" if count and types else "No usable CUDA device detected by CTranslate2."),
             "cuda_compute_types": types, "cpu_compute_types": sorted(ctranslate2.get_supported_compute_types("cpu"))}
 
 
@@ -58,11 +61,12 @@ def selections(name, device, compute_type):
     if device == "auto": device = "cuda" if capabilities["nvidia_available"] else "cpu"
     if device == "cuda" and not capabilities["nvidia_available"]:
         raise HTTPException(422, "NVIDIA acceleration is unavailable in this Whisper runtime. Choose CPU.")
-    if compute_type in {"", "default", "auto"}:
-        compute_type = COMPUTE_TYPE if device == DEVICE else ("float16" if device == "cuda" else "int8")
     allowed = capabilities["cuda_compute_types" if device == "cuda" else "cpu_compute_types"]
+    if compute_type in {"", "default", "auto"}:
+        # CUDA visibility does not imply that this GPU has fast FP16.
+        compute_type = COMPUTE_TYPE if device == DEVICE and COMPUTE_TYPE in allowed else "auto"
     if compute_type not in allowed and compute_type not in {"default", "auto"}:
-        raise HTTPException(422, "That memory/precision choice is not supported by the selected processor.")
+        raise HTTPException(422,f"Precision '{compute_type}' is unavailable on {device}. Choose Automatic or {', '.join(allowed)}.")
     return name, device, compute_type
 
 
@@ -160,7 +164,13 @@ async def transcribe_file(
                 if not chunk:
                     break
                 temporary.write(chunk)
-        segments, info = await run_in_threadpool(recognize, temporary_path, task, language, prompt, temperature, selection)
+        try:
+            segments, info = await run_in_threadpool(recognize, temporary_path, task, language, prompt, temperature, selection)
+        except (ValueError, RuntimeError) as exc:
+            if selection[1] != "cuda":
+                raise
+            logger.warning("Whisper CUDA failed compute_type=%s: %s",selection[2],exc)
+            raise HTTPException(503,f"Whisper CUDA error with {selection[2]}: {str(exc)[:300]}") from exc
         text = "".join(item["text"] for item in segments).strip()
         response_format = str(response_format or "json").lower()
         if response_format == "text":

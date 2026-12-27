@@ -25,7 +25,7 @@ except Exception:
     psutil = None
 
 
-DASHBOARD_VERSION = "15.6.3-r5.20.10"
+DASHBOARD_VERSION = "16.0.0-beta.1"
 REQUEST_FAILURE_OBSERVER = None
 
 
@@ -288,7 +288,7 @@ def initialize(base_dir: Path, core_version: str, log_path: Path, retention_days
             "status": "TEXT", "stage": "TEXT", "prompt": "TEXT", "image_count": "INTEGER DEFAULT 0",
             "source_json": "TEXT", "target_json": "TEXT", "controls_json": "TEXT", "input_json": "TEXT",
             "request_capture_json": "TEXT", "provider_attempts_json": "TEXT", "provider_result_json": "TEXT",
-            "return_json": "TEXT", "error_text": "TEXT",
+            "return_json": "TEXT", "error_text": "TEXT", "audio_owner_id": "INTEGER", "ui_task_id": "TEXT",
         })
         _ensure_columns(connection, "log_privacy", {
             "readable": "INTEGER NOT NULL DEFAULT 1", "updated_at": "REAL NOT NULL DEFAULT 0",
@@ -407,7 +407,7 @@ def json_text(value: Any) -> str:
         return json.dumps(str(value), ensure_ascii=False)
 
 
-def schema_profile_get(provider: str, model: str) -> Any:
+def schema_profile_get(provider: str, model: str, *, allow_expired: bool = False) -> Any:
     with db() as connection:
         row = connection.execute(
             "SELECT * FROM schema_profiles WHERE provider = ? AND model = ?",
@@ -416,7 +416,7 @@ def schema_profile_get(provider: str, model: str) -> Any:
     if not row:
         return None
     item = dict(row)
-    if float(item.get("expires_at") or 0) <= time.time():
+    if not allow_expired and float(item.get("expires_at") or 0) <= time.time():
         return None
     if item.get("status") != "loaded":
         return item
@@ -450,6 +450,15 @@ def provider_runtime_profile_get(provider: str, model: str, capability: str) -> 
         "success_count": int(row["success_count"] or 0),
         "last_request_id": str(row["last_request_id"] or ""),
     }
+
+
+def provider_runtime_profile_delete(provider: str, model: str, capability: str) -> None:
+    with db() as connection:
+        connection.execute(
+            "DELETE FROM provider_runtime_profiles WHERE provider=? AND model=? AND capability=?",
+            (str(provider).lower(),str(model),str(capability)),
+        )
+        connection.commit()
 
 
 def provider_runtime_profile_put(
@@ -868,7 +877,7 @@ def record_request_rejected(
 
 def update(request_id: str, stage: str, status: str = "", **fields: Any):
     allowed = {
-        "provider_attempts_json", "provider_result_json", "return_json", "error_text"
+        "provider_attempts_json", "provider_result_json", "return_json", "error_text", "audio_owner_id", "ui_task_id"
     }
     assignments = ["updated_at = ?", "stage = ?"]
     values = [time.time(), stage]
@@ -956,20 +965,31 @@ def record_request_failed(request_id: str, error: Exception):
 
 def operational_settings(payload=None):
     from operational_settings import SCHEMA, initial_values, validate
+    from image_output_profiles import starter_profiles, validated_profiles
     with db() as connection:
         connection.execute("CREATE TABLE IF NOT EXISTS operational_settings (id INTEGER PRIMARY KEY, value_json TEXT NOT NULL)")
         row = connection.execute("SELECT value_json FROM operational_settings WHERE id=1").fetchone()
         values = initial_values()
+        stored = {}
         if row:
             stored = json.loads(row["value_json"])
             if "media_window_minutes" not in stored and "image_rate_limit_window_seconds" in stored:
                 stored["media_window_minutes"] = max(1,(int(stored["image_rate_limit_window_seconds"])+59)//60)
             values.update({k:v for k,v in stored.items() if k in SCHEMA})
+        seed_presets = not stored.get("image_presets_seeded")
+        if seed_presets:
+            presets = list(values["image_output_profiles"])
+            existing_ids = {item["id"] for item in presets}
+            presets.extend(item for item in starter_profiles() if item["id"] not in existing_ids)
+            values["image_output_profiles"] = validated_profiles(presets[:24])
         if payload is not None:
             values.update(validate(payload))
-        if not row or payload is not None:
+            selected = values["default_image_output_profile"]
+            if selected and selected not in {row["id"] for row in values["image_output_profiles"]}:
+                raise ValueError("Select an existing default image processing preset.")
+        if not row or seed_presets or payload is not None:
             connection.execute("INSERT INTO operational_settings VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET value_json=excluded.value_json",
-                               (json.dumps(values),))
+                               (json.dumps({**values,"image_presets_seeded":True}),))
             connection.commit()
     return {"schema": SCHEMA, "values": values}
 
@@ -1005,6 +1025,25 @@ def record_delivery(request_id: str, evidence: Dict[str, Any]):
                error_text="Response transfer interrupted; provider may already have completed. Do not blindly regenerate.")
     elif (evidence.get("http_status") or 500) < 400:
         update(request_id, "response_sent", "complete")
+
+
+def request_overview_by_id(request_id: str):
+    with db() as connection:
+        row = connection.execute("""
+            SELECT request_id,created_at,updated_at,provider,model,endpoint,status,stage,key_suffix,
+                   audio_owner_id,image_count,target_json,substr(error_text,1,1200) AS error_text
+            FROM request_logs WHERE request_id=?
+        """, (request_id,)).fetchone()
+    if not row:
+        return None
+    item = dict(row)
+    try:
+        item["target"] = json.loads(item.pop("target_json") or "{}")
+    except ValueError:
+        item["target"] = {}
+    delivery = delivery_evidence(request_id)
+    item["delivery"] = {key: delivery[key] for key in ("http_status","body_send_complete","disconnect_observed") if key in delivery}
+    return item
 
 
 def request_detail_by_id(request_id: str):
@@ -1504,6 +1543,23 @@ def prune():
         connection.commit()
 
 
+def overview_stats() -> Dict[str, Any]:
+    """Counters for the landing page without loading request JSON into Python."""
+    with db() as connection:
+        totals = {str(row["status"]):row["n"] for row in connection.execute(
+            "SELECT status,COUNT(*) AS n FROM request_logs GROUP BY status")}
+        model_count = connection.execute(
+            "SELECT COUNT(*) FROM (SELECT provider,model FROM request_logs GROUP BY provider,model)"
+        ).fetchone()[0]
+        output_count = connection.execute("""
+            SELECT COALESCE(SUM(CASE WHEN json_valid(return_json)
+                THEN json_array_length(return_json,'$.data') ELSE 0 END),0)
+            FROM request_logs WHERE status='complete' AND endpoint IN
+                ('generation','create','edit','images/generations','images/edits')
+        """).fetchone()[0]
+    return {"totals":totals,"unique_models":model_count,"output_images":output_count}
+
+
 def stats() -> Dict[str, Any]:
     with db() as connection:
         totals = {
@@ -1568,7 +1624,7 @@ def stats() -> Dict[str, Any]:
                 """
                 SELECT provider, model, capability, profile_json, updated_at,
                        success_count, last_request_id
-                FROM provider_runtime_profiles ORDER BY updated_at DESC
+                FROM provider_runtime_profiles WHERE capability NOT LIKE 'images.contract:%' ORDER BY updated_at DESC
                 """
             )
         ]
@@ -1806,6 +1862,41 @@ def rows_all(status: str = "", sort: str = "newest", limit: int = 500, search: s
     return result
 
 
+def log_summaries(suffixes, status="", sort="newest", limit=100, search="", owner_id=None):
+    """Read request headers independently of payload and retained media size."""
+    fields = ("request_id", "created_at", "updated_at", "provider", "model", "endpoint",
+              "path", "stage", "status", "image_count", "ui_task_id")
+    clauses, args = [], []
+    if suffixes is not None:
+        suffixes = tuple(dict.fromkeys(normalized_suffix(value) for value in suffixes if value))
+        owner_clause = "audio_owner_id=?" if owner_id else ""
+        suffix_clause = "key_suffix IN (" + ",".join("?" for _ in suffixes) + ")" if suffixes else ""
+        visibility = " OR ".join(part for part in (owner_clause, suffix_clause) if part)
+        if not visibility:
+            return []
+        clauses.append("(" + visibility + ")")
+        if owner_id:
+            args.append(int(owner_id))
+        args.extend(suffixes)
+    if status in {"complete", "failed", "incomplete"}:
+        clauses.append("status=?")
+        args.append(status)
+    if search.strip():
+        searchable = (*fields, "prompt", "error_text", "query", "request_capture_json",
+                      "provider_attempts_json", "provider_result_json")
+        clauses.append("(" + " OR ".join(f"instr(lower(COALESCE({field},'')),?)>0" for field in searchable) + ")")
+        args.extend([search.strip().lower()[:256]] * len(searchable))
+    condition = " WHERE " + " AND ".join(clauses) if clauses else ""
+    direction = "ASC" if sort == "oldest" else "DESC"
+    with db() as connection:
+        rows = connection.execute(
+            "SELECT " + ",".join(fields) + ", substr(error_text,1,500) AS error_text"
+            + " FROM request_logs" + condition + f" ORDER BY created_at {direction} LIMIT ?",
+            (*args, max(1, min(500, int(limit)))),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def dashboard_html(request: Request) -> str:
     raw_base = str(request.base_url).rstrip("/")
     base = html.escape(raw_base)
@@ -1851,7 +1942,7 @@ details{{margin-top:8px}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;color:
 <header><div class="wrap"><h1>4MY Technologies Media Proxy</h1>
 <p>OpenAI-compatible image and audio routing across Replicate, WaveSpeed, Venice, and Hugging Face, with schema-aware provider translation and response normalization.</p>
 <p><a href="https://4my.io">4my.io</a></p>
-<div class="version"><span>4My Model Router <b>15.6.3-r5.20.10 · Cloud model router</b></span><span id="liveStatus">Telemetry loading</span><span>OpenAI envelope</span><span>IPv4 + IPv6</span></div></div></header>
+<div class="version"><span>4My Model Router <b>16.0.0-beta.1 · Cloud model router</b></span><span id="liveStatus">Telemetry loading</span><span>OpenAI envelope</span><span>IPv4 + IPv6</span></div></div></header>
 <main class="wrap">
 <div class="metrics">
 <div class="metric"><p>Completed</p><div class="value" id="complete">0</div></div>

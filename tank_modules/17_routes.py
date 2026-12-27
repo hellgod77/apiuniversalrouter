@@ -1,8 +1,15 @@
 # =============================================================================
 # THREE ROUTES
 # =============================================================================
-from control_plane.router import CAPABILITY_PATHS, routing_prompt_text
+from control_plane.router import CAPABILITY_PATHS, RouterContext, routing_prompt_text
+from image_repair import ImagePreflightError
 import hashlib
+
+
+def image_auto_edit_enabled(controls):
+    if "auto_edit_route" in controls:
+        return controls["auto_edit_route"]
+    return tank_dashboard.operational_settings()["values"]["auto_edit_route"]
 
 
 def enforce_tank_rate_limit(request, *, image=False):
@@ -71,6 +78,8 @@ def error_status_and_code(exc: Exception):
 
 
 def openai_error_response(provider: str, endpoint: str, exc: Exception, status_code: int = None) -> JSONResponse:
+    if isinstance(exc,ImagePreflightError):
+        return JSONResponse(exc.detail,status_code=exc.status_code,headers=exc.headers)
     if isinstance(exc,HTTPException) and isinstance(exc.detail,dict) and exc.detail.get("error",{}).get("code") in {"media_rate_limit","key_abuse_lock","invalid_api_key","read_only_key","model_not_allowed"}:
         return JSONResponse(exc.detail,status_code=exc.status_code,headers=exc.headers)
     detected_status, code, error_type = error_status_and_code(exc)
@@ -386,22 +395,40 @@ async def cloud_v1(tail: str, request: Request):
     return await cloud_router_request(tail, request)
 
 
+_hf_background_catalog = None
+_hf_catalog_last_started = 0.0
+
+def refresh_public_hf_catalog_later():
+    global _hf_background_catalog, _hf_catalog_last_started
+    now = time.monotonic()
+    if (_hf_background_catalog and not _hf_background_catalog.done()) or now-_hf_catalog_last_started<300:
+        return
+    _hf_catalog_last_started = now
+    async def refresh():
+        try:
+            await ensure_huggingface_catalog()
+        except Exception:
+            logger.warning("Public Hugging Face catalog refresh unavailable")
+    _hf_background_catalog = asyncio.create_task(refresh())
+
+
 @app.get("/api/v1/models")
 @app.get("/api/models")
 @app.get("/v1/models")
 async def global_models(request: Request, capability: str = "", refresh: bool = False):
     if request_uses_router_key(request):
         try:
-            await tank_control_plane.local_audio.gateway.whisper_options()
-            return JSONResponse(tank_control_plane.router.models(request))
+            return JSONResponse(await asyncio.to_thread(tank_control_plane.router.models,request))
         except Exception as exc:
             return openai_error_response("router", "models", exc, status_code=401)
-    try:
-        await ensure_huggingface_catalog(request, force=refresh)
-    except Exception as exc:
-        logger.warning("Global model list could not refresh Hugging Face catalog: %s", exc)
-    catalog = openai_model_list(capability=capability)
-    await tank_control_plane.local_audio.gateway.whisper_options()
+    if refresh:
+        try:
+            await asyncio.wait_for(ensure_huggingface_catalog(force=True),timeout=8)
+        except Exception:
+            logger.warning("Hugging Face refresh did not complete; serving the stored model list")
+    else:
+        refresh_public_hf_catalog_later()
+    catalog = await asyncio.to_thread(openai_model_list,capability=capability)
     hidden = tank_control_plane.database.catalog_hidden()
     catalog["data"].extend(m for m in tank_control_plane.router.shared_local_models()
                            if not capability or capability in m.get("capabilities", []))
@@ -411,6 +438,12 @@ async def global_models(request: Request, capability: str = "", refresh: bool = 
 
 @app.get("/{provider_slug}/v1/models")
 async def provider_models(provider_slug: str, request: Request, capability: str = "", refresh: bool = False):
+    if request_uses_router_key(request):
+        listing=tank_control_plane.router.models(request)
+        if provider_slug.casefold()!="api":
+            provider="huggingface" if provider_slug=="hf" else provider_slug.casefold()
+            listing["data"]=[r for r in listing["data"] if r.get("provider")==provider or r.get("owned_by")==provider]
+        return JSONResponse(listing)
     if provider_slug.lower() in ("huggingface", "hf"):
         try:
             await ensure_huggingface_catalog(request, force=refresh)
@@ -444,7 +477,16 @@ async def global_model(model_id: str, request: Request):
 
 
 @app.get("/{provider_slug}/v1/models/{model_id:path}")
-async def provider_model(provider_slug: str, model_id: str):
+async def provider_model(provider_slug: str, model_id: str, request: Request):
+    if request_uses_router_key(request):
+        try:
+            item=tank_control_plane.router.model(request,model_id)
+            provider="huggingface" if provider_slug=="hf" else provider_slug.casefold()
+            if provider!="api" and provider not in {item.get("provider"),item.get("owned_by")}:
+                raise KeyError("Model unavailable")
+            return JSONResponse(item)
+        except KeyError:
+            return JSONResponse(status_code=404,content={"error":{"message":"Model not found."}})
     normalized_provider = "huggingface" if provider_slug == "hf" else provider_slug
     profile = tank_dashboard.resolve_route_profile(normalized_provider, model_id)
     catalog = tank_dashboard.resolve_provider_catalog(normalized_provider, model_id)
@@ -488,7 +530,9 @@ async def run_global_profile_request(mode: str, request: Request):
     parsed = await parse_request_fastapi(request)
     json_data, form_data, files_data = parsed
     query_controls = parse_query_controls(request.query_params)
-    if mode in ("create", "generation") and request_has_source_image(
+    normalize_attached_images(json_data, form_data)
+    tank_key = request_uses_router_key(request)
+    if not tank_key and mode in ("create", "generation") and image_auto_edit_enabled(query_controls) and request_has_source_image(
         json_data, form_data, files_data, query_controls
     ):
         logger.warning(
@@ -498,35 +542,69 @@ async def run_global_profile_request(mode: str, request: Request):
         )
         mode = "edit"
     global_alias = payload_value("model", json_data, form_data) or payload_value("modelId", json_data, form_data)
-    if request_uses_router_key(request):
+    if tank_key:
         capability = capability_for_mode(mode)
+
+        def has_image(image_key=None):
+            controls = {**query_controls, "image_key":image_key} if image_key else query_controls
+            return request_has_source_image(json_data,form_data,files_data,controls)
+
         context = await tank_control_plane.router.resolve_request(
             request, str(global_alias or ""), capability,
             prompt_text=routing_prompt_text({"prompt": payload_value("prompt", json_data, form_data, "")}),
+            image_source=has_image,
+            auto_edit=image_auto_edit_enabled(query_controls),
         )
+        capability = getattr(request.state,"tank_image_effective_capability",capability)
+        if capability == "images.edit":
+            mode = "edit"
+            source_key = getattr(request.state,"tank_source_image_key",None)
+            if source_key and source_key not in IMAGE_KEYS:
+                attachment_fields = json_data if source_key in json_data else form_data
+                attachment_fields["images"] = attachment_fields[source_key]
         request.state.tank_media_guard = bool(context.profile.get("media_guard_enabled", 1))
         request.state.tank_model_imb_disabled = not bool(context.profile.get("imb_enabled", 1))
         enforce_tank_rate_limit(request, image=True)
-        if context.driver not in ("wavespeed", "replicate", "venice", "huggingface", "custom"):
-            return await tank_control_plane.generic_global(request, capability)
-        if "model" in json_data or not form_data:
-            json_data["model"] = context.provider_model
-        else:
-            form_data["model"] = context.provider_model
-        # Direct provider-key calls have no safe account owner. Router-key calls do,
-        # so only these requests may use the account's opt-in image retention.
-        request.state.tank_router_user_id = int(context.user["id"])
-        request.state.tank_router_key_suffix = str(context.user.get("key_suffix") or "")
-        request.state.tank_provider = context.provider
-        request.state.tank_model = context.provider_model
-        return await run_request(
-            context.provider,
-            mode,
-            request,
-            query_controls_override=context.query_controls,
-            parsed_request=parsed,
-            provider_token_override=context.provider_secret,
-        )
+        settings = tank_dashboard.operational_settings()["values"]
+        enabled = query_controls.get("image_route_fallback",context.query_controls.get("image_route_fallback",settings["image_route_fallback"]))
+        repair_enabled = settings["technical_repair_enabled"] or context.query_controls.get("technical_repair") is True
+        if repair_enabled:
+            enabled = True
+        attempts = query_controls.get("image_route_attempts",context.query_controls.get("image_route_attempts",
+            settings["repair_preflight_attempts"] if repair_enabled else settings["image_route_attempts"]))
+        candidates = list(getattr(request.state,"tank_image_route_candidates",[])) if enabled else []
+        original_model = global_alias
+        choices = [context.profile,*candidates[:max(0,min(6,int(attempts))-1)]]
+        for index, candidate in enumerate(choices):
+            if index:
+                context = RouterContext(user=context.user,profile=candidate,database=context.database)
+            try:
+                if context.driver not in ("wavespeed","replicate","venice","huggingface","custom"):
+                    if json_data:
+                        request.state.tank_prepared_payload = dict(json_data)
+                    return await tank_control_plane.forward_budgeted(request,context,capability)
+                data = dict(json_data)
+                form = dict(form_data)
+                if "model" in data or not form:
+                    data["model"] = context.provider_model
+                else:
+                    form["model"] = context.provider_model
+                request.state.tank_provider = context.provider
+                request.state.tank_model = context.provider_model
+                request.state.tank_media_guard = bool(candidate.get("media_guard_enabled",1))
+                request.state.tank_owned_image_route = True
+                request.state.tank_image_contract_owner = "images.contract:" + str(candidate.get("id") or "")
+                controls = {**context.query_controls,**{key:value for key,value in query_controls.items()
+                            if key in ("image_contract_repair","image_prompt_vision","prompt_enhancement_enabled","image_ack_mode")}}
+                if context.profile.get("image_key") and "image_key" not in query_controls:
+                    controls["image_key"] = context.profile["image_key"]
+                return await run_request(
+                    context.provider,mode,request,query_controls_override=controls,
+                    parsed_request=(data,form,files_data),provider_token_override=context.provider_secret)
+            except ImagePreflightError:
+                if index+1 >= len(choices):
+                    raise
+                logger.info("Trying configured image fallback before paid submission model=%s", original_model)
     provider_slug, separator, provider_alias = str(global_alias or "").partition(":")
     route_profile = tank_dashboard.resolve_route_profile(
         provider_slug, provider_alias, capability_for_mode(mode)
@@ -650,7 +728,14 @@ async def run_control_plane_playground(
     capability = requested_capability
     log_provider = "router"
     query_pairs = []
-    if profile_id == "local-embedding":
+    if profile_id == "local-decisions":
+        from local_decisions import MODEL_ID
+        capability = "decisions"
+        payload["model"] = MODEL_ID
+        transport_path = "/v1/decisions"
+        headers = {"Authorization":"Bearer " + playground_key(MODEL_ID),
+                   "Content-Type":"application/json", "X-Tank-Playground":"1"}
+    elif profile_id == "local-embedding":
         local_embeddings = getattr(tank_control_plane, "local_embeddings", None)
         if local_embeddings is None:
             raise HTTPException(status_code=503, detail="The local embedding worker is not ready.")
@@ -862,7 +947,7 @@ async def run_control_plane_playground(
                             "x-request-id", "x-receipt-token", "x-receipt-protocol")
     }
     response_headers.update({
-        "X-Request-ID":playground_request_id,
+        "x-request-id":playground_request_id,
         "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0, private",
         "Pragma": "no-cache",
         "Expires": "0",
@@ -875,6 +960,7 @@ async def run_control_plane_playground(
     )
 
 
+@app.post("/api/v1/images/generations")
 @app.post("/v1/images/generations")
 async def global_generations(request: Request):
     try:
@@ -885,6 +971,7 @@ async def global_generations(request: Request):
         return openai_error_response("saved-profile", "images.generations", exc)
 
 
+@app.api_route("/api/v1/images/edits", methods=["GET", "POST"])
 @app.api_route("/v1/images/edits", methods=["GET", "POST"])
 async def global_edits(request: Request):
     if request.method.upper() == "GET" and not await request.body():
@@ -910,11 +997,12 @@ async def universal_generations(provider_slug: str, request: Request):
         parsed = await parse_request_fastapi(request)
         json_data, form_data, files_data = parsed
         controls = parse_query_controls(request.query_params)
-        direct_tail = "images/edits" if request_has_source_image(json_data, form_data, files_data, controls) else "images/generations"
+        direct_tail = "images/edits" if image_auto_edit_enabled(controls) and request_has_source_image(json_data, form_data, files_data, controls) else "images/generations"
         generic_response = await tank_control_plane.generic_direct(provider_slug.lower(), direct_tail, request)
         if generic_response is not None:
             return generic_response
-        return JSONResponse(await run_request(provider_slug.lower(), "create", request, parsed_request=parsed))
+        result = await run_request(provider_slug.lower(), "create", request, parsed_request=parsed)
+        return result if isinstance(result, Response) else JSONResponse(result)
     except Exception as exc:
         logger.error("TRACEBACK %s generations:\n%s", provider_slug, traceback.format_exc())
         return openai_error_response(provider_slug, "images.generations", exc)
@@ -943,7 +1031,8 @@ async def universal_edits(provider_slug: str, request: Request):
         generic_response = await tank_control_plane.generic_direct(provider_slug.lower(), "images/edits", request)
         if generic_response is not None:
             return generic_response
-        return JSONResponse(await run_request(provider_slug.lower(), "edit", request))
+        result = await run_request(provider_slug.lower(), "edit", request)
+        return result if isinstance(result, Response) else JSONResponse(result)
     except Exception as exc:
         logger.error("TRACEBACK %s edits:\n%s", provider_slug, traceback.format_exc())
         return openai_error_response(provider_slug, "images.edits", exc)
@@ -1087,6 +1176,8 @@ async def global_profile_generic(tail: str, request: Request):
     if not request_uses_router_key(request):
         return openai_error_response("saved-profile", capability, PermissionError("A Tank router key is required."), status_code=401)
     try:
+        if capability in ("images.generate","images.edit"):
+            return await run_global_profile_request("edit" if capability=="images.edit" else "create",request)
         return await tank_control_plane.generic_global(request, capability)
     except Exception as exc:
         logger.error("TRACEBACK global %s:\n%s", capability, traceback.format_exc())
@@ -1143,7 +1234,8 @@ async def owui_query_appended_images(provider_slug: str, request: Request):
         mode, controls = extract_owui_appended_query_route(request, controls)
         if not mode:
             return JSONResponse(status_code=404, content={"error": "Unknown endpoint"})
-        return JSONResponse(await run_request(provider_slug.lower(), mode, request, query_controls_override=controls))
+        result = await run_request(provider_slug.lower(), mode, request, query_controls_override=controls)
+        return result if isinstance(result, Response) else JSONResponse(result)
     except Exception as exc:
         logger.error("TRACEBACK %s owui query route:\n%s", provider_slug, traceback.format_exc())
         return openai_error_response(provider_slug, "owui_query_route", exc)
@@ -1278,6 +1370,13 @@ async def serve_image(provider_slug: str, filename: str, request: Request):
         secret_box = getattr(getattr(tank_control_plane, "database", None), "secret_box", None)
         if secret_box is None:
             raise ValueError("Media decryption is unavailable")
+        if metadata.get("issuing_key"):
+            ticket=request.query_params.get("ticket","")
+            try:
+                if not ticket or secret_box.decrypt_bytes(ticket.encode())!=filename.encode():
+                    raise ValueError("Signed link required")
+            except Exception:
+                return JSONResponse(status_code=404,content={"error":"Invalid media link"})
         raw = secret_box.decrypt_bytes(encrypted_path.read_bytes())
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         logger.info("MEDIA DELIVERY MISS provider=%s filename=%s reason=missing_expired_or_unreadable", safe_provider, filename)

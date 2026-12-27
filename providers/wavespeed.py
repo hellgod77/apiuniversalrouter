@@ -155,7 +155,8 @@ def poll_wavespeed_accepted_task(task_id, token, timeout_seconds, poll_interval=
 
 
 def wavespeed_models_schema_map(token):
-    cache_key = "models"
+    import hashlib
+    cache_key = ("models", hashlib.sha256(str(token or "").encode()).hexdigest())
     now = time.time()
     cached = WAVESPEED_SCHEMA_CACHE.get(cache_key)
     if cached and now - cached[0] < WAVESPEED_SCHEMA_CACHE_TTL_SECONDS:
@@ -163,7 +164,7 @@ def wavespeed_models_schema_map(token):
     base_url = os.environ.get("WAVESPEED_BASE_URL", "https://api.wavespeed.ai").rstrip("/")
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
     try:
-        response = requests.get(f"{base_url}/api/v3/models", headers=headers, timeout=(10, 60))
+        response = requests.get(f"{base_url}/api/v3/models", headers=headers, timeout=(2, 5))
         if response.status_code != 200:
             logger.info("Wavespeed schema list fetch failed status=%s body=%s", response.status_code, response.text[:300])
             return {}
@@ -195,7 +196,7 @@ def wavespeed_models_schema_map(token):
         return {}
 
 
-def wavespeed_input_schema(model_ref, token):
+def wavespeed_input_schema(model_ref, token, *, refresh=False):
     model_ref = str(model_ref or "").strip()
     if not model_ref:
         return None
@@ -207,40 +208,50 @@ def wavespeed_input_schema(model_ref, token):
     now = time.time()
     cached = WAVESPEED_SCHEMA_CACHE.get(model_ref)
     if (
-        cached
+        not refresh and cached
         and now - cached[0] < WAVESPEED_SCHEMA_CACHE_TTL_SECONDS
-        and (cached[1] or {}).get("schema_source") == source_url
+        and cached[1]
     ):
         return cached[1]
     db_cached = tank_dashboard.schema_profile_get("wavespeed", model_ref)
     cache_expires_at = float((db_cached or {}).get("expires_at") or 0)
     if (
-        db_cached
+        not refresh and db_cached
         and db_cached.get("status") == "loaded"
         and cache_expires_at > now
         and isinstance(db_cached.get("schema"), dict)
-        and db_cached.get("source_url") == source_url
     ):
         schema = db_cached["schema"]
         WAVESPEED_SCHEMA_CACHE[model_ref] = (now, schema)
         return schema
+    if not refresh and db_cached and db_cached.get("status") == "failed" and now - float(db_cached.get("fetched_at") or 0) < 20:
+        return None
+    last_good = tank_dashboard.schema_profile_get("wavespeed",model_ref,allow_expired=True)
     direct_error = None
     try:
-        response = requests.get(source_url, headers={"Accept": "application/json"}, timeout=(10, 30))
+        response = requests.get(source_url, headers={"Accept": "application/json"}, timeout=(2, 4))
         response.raise_for_status()
-        document = response.json().get("data") or {}
-        schemas = (((document.get("components") or {}).get("schemas")) or {})
-        input_schema = schemas.get("Input") or schemas.get("input") or {}
-        properties = input_schema.get("properties") if isinstance(input_schema, dict) else None
-        if not isinstance(properties, dict):
-            raise ValueError("public schema response has no Input.properties")
-        api_path = None
-        result_path = None
-        for path, methods in (document.get("paths") or {}).items():
-            if isinstance(methods, dict) and "post" in methods and not api_path:
-                api_path = path
-            if isinstance(methods, dict) and "get" in methods and not result_path:
-                result_path = path
+        response_body = response.json()
+        document = response_body.get("data", response_body)
+        if not isinstance(document, dict):
+            raise ValueError("Unexpected WaveSpeed schema document")
+        schemas = (document.get("components") or {}).get("schemas") or {}
+        path_items = document.get("paths") or {}
+        api_path = next((path for path, methods in path_items.items()
+                         if isinstance(methods, dict) and "post" in methods), None)
+        result_path = next((path for path, methods in path_items.items()
+                            if isinstance(methods, dict) and "get" in methods), None)
+        input_schema = schemas.get("Input") or schemas.get("input") or document.get("request_schema") or document
+        if not input_schema.get("properties") and api_path:
+            post = path_items[api_path].get("post") or {}
+            content = (post.get("requestBody") or {}).get("content") or {}
+            input_schema = (content.get("application/json") or {}).get("schema") or {}
+            ref = input_schema.get("$ref") or ""
+            if ref.startswith("#/components/schemas/"):
+                input_schema = schemas.get(ref.rsplit("/",1)[-1]) or {}
+        properties = input_schema.get("properties")
+        if not isinstance(properties, dict) or not properties:
+            raise ValueError("WaveSpeed did not publish the model input properties")
         schema = {
             "model": model_ref,
             "properties": properties,
@@ -263,20 +274,12 @@ def wavespeed_input_schema(model_ref, token):
         direct_error = exc
         logger.info("Wavespeed public schema fetch error model=%s error=%s", model_ref, exc)
 
-    # Keep a still-valid authenticated schema only as a no-network fallback.
-    # It must never prevent a fresh public model schema from being checked first.
-    if (
-        db_cached
-        and db_cached.get("status") == "loaded"
-        and cache_expires_at > now
-        and isinstance(db_cached.get("schema"), dict)
-    ):
-        schema = db_cached["schema"]
-        WAVESPEED_SCHEMA_CACHE[model_ref] = (now, schema)
-        logger.info(
-            "Wavespeed using cached fallback schema model=%s source=%s public_error=%s",
-            model_ref, db_cached.get("source_url"), direct_error,
-        )
+    # The last verified contract can cover a temporary schema outage. A
+    # provider rejection invalidates it explicitly and never takes this path.
+    if last_good and last_good.get("status") == "loaded" and isinstance(last_good.get("schema"),dict):
+        schema = last_good["schema"]
+        WAVESPEED_SCHEMA_CACHE[model_ref] = (now,schema)
+        logger.info("Wavespeed reused the last verified schema model=%s",model_ref)
         return schema
 
     schemas = wavespeed_models_schema_map(token)
@@ -358,7 +361,16 @@ def run_wavespeed_caller(plan):
         "image_reference", "image_references", "reference", "mask", "mask_image",
     ]
     fallback_keys = [key for key in fallback_keys if key != current_key]
-    schema = wavespeed_input_schema(plan["model"], plan["token"])
+    schema = plan["prefetched_schema"] if "prefetched_schema" in plan else wavespeed_input_schema(plan["model"],plan["token"])
+    learned = plan.get("verified_image_contract") or {}
+    if (plan.get("repair_image_contract") or (not schema and learned)) and not plan.get("pure_mode"):
+        repair_key = plan.get("schema_repair_key") or learned.get("image_key")
+        if schema and forced_image_key not in (schema.get("properties") or {}):
+            forced_image_key = None
+        if repair_key and (not schema or repair_key in (schema.get("properties") or {})):
+            current_key = repair_key
+            forced_image_key = repair_key
+
     if forced_image_key:
         logger.info("Wavespeed image key forced by client/model prefix: %s", forced_image_key)
     else:
@@ -657,6 +669,8 @@ def run_wavespeed_caller(plan):
             plan["learned_provider_profile"] = {"controls": controls}
 
     if not plan.get("pure_mode"):
+        if plan.get("repair_image_contract") and learned.get("dimensions"):
+            apply_wavespeed_rejected_dimension_limits(learned["dimensions"])
         normalize_wavespeed_output_format()
 
     logger.info(
@@ -687,6 +701,22 @@ def run_wavespeed_caller(plan):
             send_payload = enforce_single_output_default("wavespeed", plan, send_payload, schema)
         if force_scalar_image and current_key in send_payload and isinstance(send_payload[current_key], list) and len(send_payload[current_key]) == 1:
             send_payload[current_key] = send_payload[current_key][0]
+        if plan.get("repair_image_contract") and wavespeed_dimension_limits and not plan.get("pure_mode"):
+            geometry = plan.get("geometry") or {}
+            width = int(send_payload.get("width") or geometry.get("width") or 0)
+            height = int(send_payload.get("height") or geometry.get("height") or 0)
+            size = re.fullmatch(r"(\d+)\s*([xX*])\s*(\d+)",str(send_payload.get("size") or ""))
+            if size:
+                width,height = int(size[1]),int(size[3])
+            if width and height:
+                width,height,changed = dimensions_within_provider_limits(width,height,wavespeed_dimension_limits)
+                if changed:
+                    if "width" in send_payload:
+                        send_payload["width"] = width
+                    if "height" in send_payload:
+                        send_payload["height"] = height
+                    if size:
+                        send_payload["size"] = f"{width}{size[2]}{height}"
         validate_provider_image_submission("wavespeed", plan, send_payload, current_key, schema)
         logger.debug(
             "WAVESPEED PROVIDER ATTEMPT transport=%s model=%s image_key=%s scalar_image=%s payload=%s",
@@ -697,6 +727,7 @@ def run_wavespeed_caller(plan):
             send_payload,
         )
         try:
+            plan["provider_submit_attempted"] = True
             tank_dashboard.record_provider_attempt(
                 plan.get("request_id"),
                 "wavespeed",
@@ -717,6 +748,8 @@ def run_wavespeed_caller(plan):
                     max_retries=0,
                 )
             remember_successful_wavespeed_shape(send_payload)
+            if (plan.get("remember_image_contract") or plan.get("repair_image_contract")) and (plan.get("image_delivery") or {}).get("schema_confirmed"):
+                plan["confirmed_image_contract"] = {"image_key":current_key,"dimensions":wavespeed_dimension_limits}
             remember_successful_client_image_defaults("wavespeed", plan, send_payload)
             return result
         except Exception as exc:
@@ -744,6 +777,8 @@ def run_wavespeed_caller(plan):
                             f"no replacement task was submitted: {recovery_exc}"
                         ) from recovery_exc
                 raise RuntimeError(f"Wavespeed API error after accepted task; not retried to avoid duplicate billing: {text}")
+            if re.search(r"content.policy|moderation|content.safety|guardrail|unsafe.prompt",text,re.I):
+                raise RuntimeError("WaveSpeed rejected the request under its content rules. Review the provider reason before changing the prompt: " + text) from exc
             if "504 Gateway Time-out" in text or "stgw" in text:
                 raise RuntimeError("Wavespeed servers timed out. Try again later.")
             if plan.get("pure_mode"):
@@ -752,6 +787,8 @@ def run_wavespeed_caller(plan):
                 ) from exc
             rejected_fields = wavespeed_rejected_fields(text)
             rejected_geometry = rejected_fields & REPLICATE_GEOMETRY_KEYS
+            if plan.get("repair_image_contract") and (rejected_geometry or current_key in rejected_fields or provider_error_dimension_max(text)):
+                plan["image_contract_rejected"] = True
             if rejected_geometry and switch_to_wavespeed_schema_geometry(
                 "rejected_fields=" + ",".join(sorted(rejected_geometry))
             ):
@@ -797,7 +834,7 @@ def run_wavespeed_caller(plan):
                 continue
             dimension_limits = provider_error_dimension_max(text)
             if dimension_limits:
-                if prompt_direct_keys(plan) & PROMPT_DIRECT_DIMENSION_KEYS:
+                if not plan.get("repair_image_contract") and prompt_direct_keys(plan) & PROMPT_DIRECT_DIMENSION_KEYS:
                     raise RuntimeError(
                         "Wavespeed rejected explicit prompt --{} dimensions with hard margins "
                         f"{dimension_limits}. Direct parameters were not rewritten. Provider error: {text}"

@@ -49,10 +49,37 @@ class KeyPolicy:
             con.execute("INSERT OR REPLACE INTO key_policies VALUES (?,?)", (key_id, json.dumps(limits)))
         return limits
 
-    def usage(self, key_id):
+    def usage(self, key_id, hours=168):
         with self.db.connect() as con:
-            rows = con.execute("SELECT * FROM key_usage WHERE key_id=? ORDER BY stamp DESC LIMIT 250", (key_id,)).fetchall()
+            rows = con.execute("SELECT * FROM key_usage WHERE key_id=? AND stamp>=? ORDER BY stamp DESC LIMIT 250",
+                               (key_id,time.time()-hours*3600)).fetchall()
         return [dict(row) for row in rows]
+
+    def summary(self, key_id, hours):
+        since = time.time()-max(1,min(168,hours))*3600
+        with self.db.connect() as con:
+            row = con.execute("""
+                SELECT COUNT(*) AS requests, SUM(status>=400) AS errors,
+                    SUM(generated) AS media, SUM(tokens) AS tokens, SUM(cost) AS cost,
+                    COUNT(tokens) AS token_reports, COUNT(cost) AS cost_reports
+                FROM key_usage WHERE key_id=? AND stamp>=?
+            """,(key_id,since)).fetchone()
+        return dict(row)
+
+    def timeline(self, key_id, hours):
+        now = time.time()
+        since = now - hours * 3600
+        with self.db.connect() as con:
+            rows = con.execute("""
+                SELECT CAST(stamp / 600 AS INTEGER) AS bucket, COUNT(*) AS requests,
+                       COALESCE(SUM(generated),0) AS media, SUM(tokens) AS tokens,
+                       SUM(status>=400) AS errors
+                  FROM key_usage WHERE key_id=? AND stamp>=?
+                 GROUP BY bucket ORDER BY bucket
+            """, (key_id, since)).fetchall()
+        by_time = {row["bucket"]: dict(row) for row in rows}
+        return [{"start": b * 600, **(by_time.get(b) or {"requests":0,"media":0,"tokens":None,"errors":0})}
+                for b in range(int(since // 600), int(now // 600) + 1)]
 
     @staticmethod
     def locked(until, now):

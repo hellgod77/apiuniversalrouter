@@ -15,10 +15,17 @@ def run(config):
         with sqlite3.connect(p['db']) as c:c.execute('UPDATE maintenance_patches SET status=?,detail=? WHERE id=?',(status,detail,p['id']))
     def restart():return subprocess.run(['systemctl','restart',p['unit']],capture_output=True,text=True,timeout=60)
     def healthy():
-        for _ in range(35):
+        for _ in range(50):
             try:
-                with urllib.request.urlopen('http://127.0.0.1:'+str(p['port'])+'/health',timeout=2) as r:
-                    if r.status==200:return True
+                base = 'http://127.0.0.1:' + str(p['port'])
+                for route in ('/health', '/api/v15/status', '/v1/models'):
+                    with urllib.request.urlopen(base+route,timeout=2) as response:
+                        if response.status != 200:
+                            raise RuntimeError('Health check failed for ' + route)
+                        value = json.load(response)
+                        if route == '/v1/models' and not isinstance(value.get('data'), list):
+                            raise RuntimeError('Model discovery returned an invalid response')
+                return True
             except Exception:pass
             time.sleep(1)
         return False

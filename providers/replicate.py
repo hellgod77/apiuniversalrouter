@@ -142,17 +142,18 @@ def run_replicate_sdk_poll(model_ref, payload, token, timeout_seconds):
     )
     started_at = time.monotonic()
     last_activity_at = started_at
+    poll_failures = 0
     try:
         while True:
             prediction_data = prediction_to_dict(prediction)
             status = str(prediction_data.get("status") or "").lower()
             output = prediction_data.get("output")
             error = prediction_data.get("error")
+            if status in ("failed", "canceled", "cancelled"):
+                raise RuntimeError(f"prediction failed status={status}: {error or prediction_data}")
             if output:
                 logger.info("Replicate: prediction id=%s returned output status=%s", prediction_id, status or "unknown")
                 return prediction_data
-            if status in ("failed", "canceled", "cancelled"):
-                raise RuntimeError(f"prediction failed status={status}: {error or prediction_data}")
             if status == "succeeded":
                 raise RuntimeError(f"prediction succeeded but returned no output: {prediction_data}")
             timeout_error = provider_poll_timeout_error(
@@ -164,7 +165,12 @@ def run_replicate_sdk_poll(model_ref, payload, token, timeout_seconds):
             try:
                 prediction = client.predictions.get(prediction_id)
                 last_activity_at = time.monotonic()
+                poll_failures = 0
             except Exception as exc:
+                poll_failures += 1
+                status = getattr(exc,"status",None) or getattr(exc,"status_code",None)
+                if poll_failures>=6 or status in {400,401,403,404,422}:
+                    raise RuntimeError("Prediction status lookup failed: "+str(exc)) from exc
                 logger.warning(
                     "Replicate: poll get failed id=%s; continuing to poll the same prediction. error=%s",
                     prediction_id,
@@ -486,7 +492,7 @@ def run_replicate_caller(plan):
     fallback_keys = [key for key in fallback_keys if key != current_key]
 
     current_model = plan["model"]
-    schema = replicate_input_schema(current_model, plan["token"])
+    schema = plan["prefetched_schema"] if "prefetched_schema" in plan else replicate_input_schema(current_model,plan["token"])
     # Geometry retries may intentionally discard a stale schema profile. Keep
     # the initial profile for the separate image-delivery confirmation gate.
     delivery_schema = schema

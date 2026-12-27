@@ -8,12 +8,12 @@ const state = {
   accounts: [],
   profiles: [],
   modelRouters: [],
+  imageOutputProfiles: [],
   keys: [],
   imageRetention: {retain_image_artifacts: false, retention_days: 30},
   logPrivacy: true,
   playgroundProfileId: "",
   users: [],
-  services: [],
   modules: [],
   audit: [],
   apiRequests: [],
@@ -41,7 +41,6 @@ const esc = (value) => String(value ?? "").replace(/[&<>'"]/g, (character) => ({
 const formatDate = (value) => value ? new Date(Number(value) * 1000).toLocaleString() : "Never";
 const pretty = (value) => JSON.stringify(value ?? {}, null, 2);
 const THEME_STORAGE_KEY = "tank-v15-theme";
-TankAudio.mount(document.querySelector("#localAudio"), {csrf: () => state.csrf, isAdmin: () => state.user?.role === "admin"});
 const KNOWN_IMAGE_KEYS = [
   "images", "image", "image_input", "input_image", "input_images",
   "image_url", "input_image_url", "input_image_urls", "image_b64", "image_base64",
@@ -59,6 +58,8 @@ const CAPABILITY_PATHS = {
   responses: "/responses",
   completions: "/completions",
   embeddings: "/embeddings",
+  decisions: "/decisions",
+  "video.edit": "/videos/edits",
 };
 const PLAYGROUND_DEFAULTS = {
   "images.generate": {endpoint: "images/generations", attachment: "", payload: {prompt: "Describe the image", response_format: "b64_json"}},
@@ -71,11 +72,12 @@ const PLAYGROUND_DEFAULTS = {
   chat: {endpoint: "chat/completions", attachment: "", payload: {messages: [{role: "user", content: "Hello"}]}},
   responses: {endpoint: "responses", attachment: "", payload: {input: "Hello"}},
   completions: {endpoint: "completions", attachment: "", payload: {prompt: "Hello", max_tokens: 64}},
+  decisions: {endpoint: "decisions", attachment: "", payload: {input:"Review this code", rules:[{operator:"contains",match:"code",result:"coding"}],default:"general"}},
   embeddings: {endpoint: "embeddings", attachment: "", payload: {input: "Text to embed"}},
 };
 
 function playgroundTextKey(capability) {
-  return ["audio.speech", "embeddings", "responses"].includes(capability) ? "input" : "prompt";
+  return ["audio.speech", "embeddings", "responses", "decisions"].includes(capability) ? "input" : "prompt";
 }
 
 function syncPlaygroundBasics(form) {
@@ -259,9 +261,9 @@ function toast(message, bad = false) {
 }
 
 async function api(path, options = {}) {
-  const config = {...options};
+  const {taskLabel,...config} = options;
   const mutating = Boolean(config.method && !["GET", "HEAD"].includes(config.method.toUpperCase()));
-  const task = mutating ? window.TankTasks?.begin("Saving changes", {page: state.activePage}) : null;
+  const task = mutating && taskLabel !== false ? window.TankTasks?.begin(taskLabel || "Saving changes", {page: state.activePage}) : null;
   config.headers = {...(options.headers || {})};
   if (path.includes("/api/agent-control/") || path.includes("/api/v15/admin/maintenance/")) config.headers["x-4my-control"]="1";
   if (options.body && !(options.body instanceof FormData) && typeof options.body !== "string") {
@@ -279,6 +281,10 @@ async function api(path, options = {}) {
     throw error;
   }
   const contentType = response.headers.get("content-type") || "";
+  if(contentType.includes("text/html")){
+    const msg=response.status===524?"Gateway timed out. Check Tasks or Repair sessions before retrying.":"Expected API data but received a web page (HTTP "+response.status+"). Check sign-in and proxy routing.";
+    task?.fail(msg);throw Error(msg);
+  }
   const data = contentType.includes("application/json") ? await response.json() : await response.text();
   if (!response.ok) {
     const message = data?.detail || data?.error?.message || data?.message || String(data) || `HTTP ${response.status}`;
@@ -323,7 +329,10 @@ function renderStatus() {
   $("#providerSummary").innerHTML = (data.providers || []).map((provider) => `<span class="chip"><i></i><b>${esc(provider.display_name)}</b><small>${esc(provider.capabilities.length)} routes</small></span>`).join("") || `<div class="empty">No providers are enabled.</div>`;
   $("#serviceSummary").innerHTML = (data.services || []).map((service) => {
     const online = service.health?.online;
-    return `<div class="servicebrief ${online ? "online" : ""}"><b>${esc(service.display_name)}</b><small>${online ? `${service.health.latency_ms ?? 0} ms` : esc(service.last_status || "stopped")}</small></div>`;
+    const latency=Number(service.health?.latency_ms || 0);
+    const details=[online && latency ? latency+" ms" : service.last_status || "Running",
+      service.memory_mb==null?"":service.memory_mb+" MB RAM"].filter(Boolean).join(" · ");
+    return '<div class="servicebrief '+(online?"online":"")+'"><b>'+esc(service.display_name)+'</b><small>'+esc(details)+'</small></div>';
   }).join("") || `<div class="empty">No local services are configured.</div>`;
   const bootstrap = data.bootstrap || {};
   $("#setupForm").hidden = !bootstrap.required;
@@ -359,9 +368,14 @@ function formatBytes(value) {
   return `${bytes.toFixed(unit === "B" ? 0 : 1)} ${unit}`;
 }
 
-async function loadStatus(showHealth = false) {
+async function loadStatus(showHealth = false, attempt = 0) {
   try {
-    state.status = await api(`/api/v15/status?health=${showHealth ? "true" : "false"}`);
+    const current = await api(`/api/v15/status?health=${showHealth ? "true" : "false"}`);
+    if (current.status_pending) {
+      if (attempt < 10) setTimeout(() => loadStatus(false, attempt + 1), 750);
+      return;
+    }
+    state.status = current;
     renderStatus();
   } catch (error) {
     $("#liveDot").className = "statusdot offline";
@@ -388,6 +402,7 @@ const guides = {
     ["Responses", "/v1/responses"],
     ["Completions", "/v1/completions"],
     ["Embeddings", "/v1/embeddings"],
+    ["Decisions", "/v1/decisions"],
     ["Video", "/v1/videos/generations"],
   ],
   direct: [
@@ -410,8 +425,76 @@ function renderGuide(group = "images") {
   const base = location.origin;
   $("#endpointGuide").innerHTML = guides[group].map(([label, path], index) => {
     const id = `guide-${group}-${index}`;
-    return `<div class="endpointrow"><b>${esc(label)}</b><code id="${id}">${esc(base + path)}</code><button type="button" data-copy="${id}">Copy</button></div>`;
+    return `<div class="endpointrow"><button type="button" class="secondary endpoint-label" data-endpoint-detail="${group}:${index}">${esc(label)}</button><code id="${id}">${esc(base + window.routerUrl(path))}</code><button type="button" data-copy="${id}">Copy</button></div>`;
   }).join("");
+}
+
+function openEndpointDetail([label,path]) {
+  showDetail(label,location.origin + window.routerUrl(path));
+  $("#copyDetail").textContent = "Copy";
+  const section=$("#detailSections");
+  const nav=document.createElement("div");
+  nav.className="formactions";
+  const targets=[["Models and routes","profiles"],["Provider connections","accounts"]];
+  for (const [title,panel] of targets) {
+    const link=document.createElement("button");
+    link.type="button";
+    link.textContent=title;
+    link.onclick=()=>$("#detailDialog").close();
+    if (state.user) link.dataset.openWorkPanel=panel;
+    else link.dataset.authRequired="true";
+    nav.append(link);
+  }
+  const test=document.createElement("button");
+  test.type="button";
+  test.textContent="Open Playground";
+  test.dataset.page="playground";
+  test.dataset.authRequired="true";
+  test.onclick=()=>$("#detailDialog").close();
+  nav.append(test);
+  section.append(nav);
+  if (!state.user) return;
+  const matching = Object.entries(PLAYGROUND_DEFAULTS).find(([,spec])=>path.endsWith("/"+spec.endpoint));
+  const routes = matching ? state.profiles.filter(profile=>profile.capability===matching[0]) : [];
+  if (!routes.length) return;
+  const list = document.createElement("div");
+  list.className = "endpoint-related-models";
+  for (const profile of routes) {
+    const link = document.createElement("button");
+    link.type = "button";
+    link.className = "secondary";
+    link.textContent = profile.public_id;
+    link.dataset.openWorkPanel = "profiles";
+    link.dataset.editProfile = profile.id;
+    link.onclick = () => $("#detailDialog").close();
+    list.append(link);
+  }
+  section.append(list);
+}
+
+async function openRouteChecks(model = "") {
+  showDetail("Check saved routes","Checking saved profiles and schemas…");
+  const dialog=$("#detailDialog"), detail=$("#detailSections");
+  try {
+    const result=await api(scopedPath("/api/v15/model-checks"+(model?"?public_id="+encodeURIComponent(model):"")));
+    if (!dialog.open || $("#detailTitle").textContent !== "Check saved routes") return;
+    $("#detailBody").textContent = "Configuration check complete. No inference ran.";
+    const list=document.createElement("ul");
+    list.className="route-check-results";
+    for (const row of result.items || []) {
+      const li=document.createElement("li");
+      li.textContent=row.name+" · "+(cloudCaps[row.capability] || row.capability)+" · "+row.detail;
+      li.dataset.check=row.status;
+      list.append(li);
+    }
+    if (!list.children.length) list.textContent = "No saved routes to check.";
+    const help=document.createElement("button");
+    help.type="button";help.className="secondary";help.textContent="Ask Router AI";
+    help.dataset.routingHelp="reviewing these route checks"+(model?" for "+model:"")+". "+list.textContent.slice(0,1500);
+    detail.append(list,help);
+  } catch(error) {
+    $("#detailBody").textContent=error.message;
+  }
 }
 
 function renderQueryReference() {
@@ -446,7 +529,10 @@ async function loadQueryReference() {
 }
 
 async function loadModelCatalog() {
-  const data = await api("/v1/models");
+  const account=state.user;
+  const owner=state.scopeUserId;
+  const data = await api(account?scopedPath("/api/v15/model-catalog"):"/v1/models");
+  if(account!==state.user || owner!==state.scopeUserId)return;
   state.catalog = (data.data || []).map((item, index) => ({
     ...item,
     query_parameters: normalizeRouteQueryParameters(item),
@@ -459,35 +545,14 @@ async function loadModelCatalog() {
   renderQueryReference();
   renderQueryBuilder();
   renderModelHub();
-  refreshEmbeddingInstallStatus();
-  if (state.user) renderProfiles();
-}
-
-async function refreshEmbeddingInstallStatus() {
-  const status = $("#embeddingInstallStatus");
-  const button = $("#installEmbeddingsModel");
-  if (!status || !button) return;
-  try {
-    const value = await api("/api/v15/admin/embeddings");
-    status.textContent = value.installing ? "Installing and verifying model…" :
-      value.install_error ? ("Install failed: " + value.install_error) :
-      value.installed ? (value.loaded ? "Installed · loaded in memory" : "Installed · loads on first request") :
-      "Not installed";
-    button.disabled = Boolean(value.installing);
-    button.textContent = value.installing ? "Installing…" : value.installed ? "Reinstall / verify MiniLM" : "Install local MiniLM embeddings";
-    return value;
-  } catch (error) {
-    status.textContent = error.message || "Sign in as an administrator to manage local embeddings.";
-    button.disabled = true;
-  }
+  if (state.user) {renderProfiles();renderPlayground();}
 }
 
 function renderModelHub() {
   const target = $("#modelHubCatalog");
   if (!target) return;
   const rows = state.catalog || [];
-  const local = rows.filter((item) => String(item.owned_by || item.provider || "").startsWith("local-") || String(item.owned_by || "").includes("4my-local"));
-  const external = rows.filter((item) => !local.includes(item));
+  
   const card = (item) => {
     const capability = item.capability || (item.capabilities || []).join(", ") || "routed model";
     const ready = item.ready === false ? (item.id === "sentence-transformers/all-MiniLM-L6-v2" ? "Loads on first request" : "Install or start in Local engines") : "Available";
@@ -495,11 +560,6 @@ function renderModelHub() {
     return `<div class="listrow"><div><b>${esc(item.name || item.label || item.id)}</b><small>${esc(item.id)}</small></div><div><span class="badge">${esc(capability)}</span><small>${esc(item.runtime || item.owned_by || "cloud route")}</small></div><div><span class="badge ${readiness}">${ready}</span></div></div>`;
   };
   target.innerHTML = rows.length ? rows.map(card).join("") : `<div class="empty"><b>No models were returned for this router key.</b><small>Sign in and configure a local engine or a cloud route.</small></div>`;
-  const embeddings = $("#embeddingHubStatus");
-  if (embeddings) {
-    const items = rows.filter((item) => item.capability === "embeddings" || (item.capabilities || []).includes("embeddings"));
-    embeddings.innerHTML = items.length ? items.map(card).join("") : `<div class="empty"><b>No embedding route is exposed to this key.</b><small>Configure a saved cloud embedding profile, or use the local MiniLM model when its runtime is available.</small><button data-page="playground" type="button">Open embeddings playground</button></div>`;
-  }
 }
 
 function renderQueryBuilder() {
@@ -556,10 +616,26 @@ function selectQueryRoute(key) {
 }
 
 function setSignedIn(user, csrf) {
-  if (!user) closeRequestStream();
+  if (!user) {
+    closeRequestStream();
+    state.catalog=[];
+    state.playgroundProfileId="";
+    $("#playgroundResult").replaceChildren();
+    $("#playgroundReview").replaceChildren();
+    $("#playgroundForm").reset();
+    if(playgroundMediaUrl)URL.revokeObjectURL(playgroundMediaUrl);
+    playgroundMediaUrl="";
+  }
   state.user = user;
   state.csrf = csrf || "";
   state.scopeUserId = user ? Number(user.id) : null;
+  window.TankSettings?.clear?.();
+  ++keyEpoch; ++groupEpoch; ++accessVersion;
+  delete $("#newRouterKeyForm").dataset.owner;
+  if(user)prepareKeyCreator();
+  else $("#newRouterKeyForm").reset();
+  groupDialog.close();modelAccessDialog.close();
+  TankStudio.session(user);
   $("#activeUser").hidden = !user;
   $("#signOutButton").hidden = !user;
   $("#signInButton").hidden = Boolean(user);
@@ -574,6 +650,7 @@ function setSignedIn(user, csrf) {
   if (!user && !["status", "endpoints"].includes(state.activePage)) state.activePage = "status";
   switchPage(state.activePage, false);
   if (user?.role === "admin") loadMediaCache().catch(console.error);
+  if (user) loadModelCatalog().catch(error=>toast(error.message,true));
 }
 
 function switchPage(page, scroll = true) {
@@ -582,6 +659,7 @@ function switchPage(page, scroll = true) {
   if (selected === "admin" && state.user?.role !== "admin") selected = "status";
   $("#globalCatalogPanel").hidden = state.user?.role !== "admin";
   state.activePage = selected;
+  window.TankTasks?.setSignedIn(Boolean(state.user));
   document.body.classList.toggle("logs-view-active", selected === "logs");
   requestAnimationFrame(() => {
     const shell = $(".sticky-shell");
@@ -596,8 +674,9 @@ function switchPage(page, scroll = true) {
     panel.classList.toggle("active", active);
   });
   $("#adminScopeBar").hidden = !(
-    state.user?.role === "admin" && ["workspace", "cloud", "logs"].includes(selected)
+    state.user?.role === "admin" && ["models", "workspace", "cloud", "logs"].includes(selected)
   );
+  TankStudio.pageOpened(selected);
   if (selected === "cloud" && state.user) scheduleCloudDiscovery();
   if (selected === "logs" && state.user) loadLogs().catch(console.error);
   if (scroll) window.scrollTo({top: 0, behavior: "smooth"});
@@ -658,7 +737,8 @@ async function restoreSession() {
 
 async function loadPrivateData(refreshAdmin = true) {
   if (!state.user) return;
-  const [providers, accounts, profiles, modelRouters, keys, imageRetention, learnedRoutes, logPrivacy] = await Promise.all([
+  const requestedOwner=selectedOwnerId();
+  const [providers, accounts, profiles, modelRouters, keys, imageRetention, learnedRoutes, logPrivacy, imageOutputProfiles] = await Promise.all([
     api(`/api/v15/providers?all=${state.user.role === "admin"}`),
     api(scopedPath("/api/v15/provider-accounts")),
     api(scopedPath("/api/v15/model-profiles")),
@@ -667,11 +747,15 @@ async function loadPrivateData(refreshAdmin = true) {
     api(scopedPath("/api/v15/account/image-retention")),
     api("/api/v15/learned-routes"),
     api(scopedPath("/api/v15/logs/privacy")),
+    api("/api/v15/image-output-profiles"),
   ]);
+  if(!state.user || requestedOwner!==selectedOwnerId())return;
   state.providers = providers.items || [];
   state.accounts = accounts.items || [];
   state.profiles = profiles.items || [];
   state.modelRouters = modelRouters.items || [];
+  state.imageOutputProfiles = imageOutputProfiles.items || [];
+  renderImagePresetChoices();
   state.keys = keys.items || [];
   state.imageRetention = imageRetention || state.imageRetention;
   state.logPrivacy = Boolean(logPrivacy?.readable);
@@ -722,7 +806,8 @@ function renderPlayground() {
   const select = form.elements.profile_id;
   const current = state.playgroundProfileId;
   const localEmbeddingId = "local-embedding";
-  const localAudio = state.catalog.filter((item) => String(item.owned_by || item.provider || "").startsWith("local-") && item.id && item.capability);
+  const localAudio = state.catalog.filter(item=>String(item.owned_by || item.provider || "").startsWith("local-") &&
+    item.installed && ["audio.speech","audio.transcribe"].includes(item.capability));
   const learned = state.learnedRoutes;
   const trees = state.modelRouters.filter(item => item.enabled && Object.keys(item.bindings || {}).some(cap => PLAYGROUND_DEFAULTS[cap]));
   const knownSelection = trees.some(item => "router:"+item.id === current) || current === localEmbeddingId || state.profiles.some((profile) => String(profile.id) === String(current)) || learned.some((item) => item._playgroundId === current) || localAudio.some((item) => localAudioPlaygroundId(item) === current);
@@ -734,14 +819,16 @@ function renderPlayground() {
   const localEmbedding = select.value === localEmbeddingId;
   const localAudioModel = localAudio.find((item) => localAudioPlaygroundId(item) === select.value);
   const tree = trees.find(item => "router:"+item.id === select.value);
-  const validOps = tree ? Object.keys(tree.bindings).filter(cap => PLAYGROUND_DEFAULTS[cap]) : [];
+  const validOps = tree ? Object.keys(tree.bindings).filter(cap => PLAYGROUND_DEFAULTS[cap])
+    : selected ? state.profiles.filter(profile => profile.enabled && profile.public_id === selected.public_id).map(profile => profile.capability)
+    : [];
   const requestedOp = form.elements.capability.value;
   const capability = localEmbedding ? "embeddings" : (localAudioModel?.capability || learnedRoute?.capability || selected?.capability ||
     (tree && !validOps.includes(requestedOp) ? validOps[0] : requestedOp) || "images.generate");
   const setupChanged = form.dataset.loadedSelection !== select.value || form.dataset.loadedOperation !== capability;
   form.dataset.loadedSelection = select.value;
   form.dataset.loadedOperation = capability;
-  for (const option of form.elements.capability.options) option.disabled = Boolean(tree && !validOps.includes(option.value));
+  for (const option of form.elements.capability.options) option.disabled = Boolean((tree || selected) && !validOps.includes(option.value));
   form.elements.capability.value = capability;
   const previousProvider = form.elements.provider_slug.value;
   const previousAccount = form.elements.provider_account_id.value;
@@ -802,6 +889,7 @@ function renderPlayground() {
     syncPlaygroundBasics(form);
   }
   const draftReady = Boolean(form.elements.provider_slug.value && (form.elements.provider_account_id.value || form.elements.temporary_key.value.trim()) && form.elements.provider_model.value.trim());
+  updateTestFields();
   const localModel = localEmbedding || Boolean(localAudioModel);
   const run = form.querySelector("button[type=submit]");
   run.disabled = Boolean(run.dataset.running) || (!localModel && !tree && !selected && !draftReady) || state.user?.role === "viewer";
@@ -838,21 +926,6 @@ function renderAccounts() {
   $("#accountList").innerHTML = state.accounts.map((account) => `<div class="listrow"><div><b>${esc(account.provider_name)}</b><small>${esc(account.label)}</small></div><div><span class="badge ${account.enabled ? "ok" : "warn"}">${account.enabled ? "Enabled" : "Disabled"}</span><small>${account.has_secret ? "Credential stored" : "No credential"}</small></div><div class="actions">${editable ? `<button type="button" data-discover-account="${account.id}">Select models</button><button type="button" data-edit-account="${account.id}">Edit</button><button class="danger" type="button" data-delete-account="${account.id}">Delete</button>` : ""}</div></div>`).join("") || `<div class="empty"><b>No provider credentials are saved for this account.</b><small>Select a provider, enter its API key, and save it. Model profiles cannot be saved until this step is complete.</small></div>`;
 }
 
-function renderProfileSetupGuide() {
-  const activeKey = state.keys.some((item) => item.active);
-  const done = [state.accounts.length > 0, learnedCatalogItems().length > 0, state.profiles.length > 0, activeKey];
-  const current = done.findIndex((value) => !value);
-  const steps = [
-    ["1. Provider account", "Save the provider API key under Provider accounts."],
-    ["2. Learned route", "Run a successful direct request or choose a discovered catalog route."],
-    ["3. Model profile", "Use the route, verify its image key and parameters, then save."],
-    ["4. Client", "Use the router key with /v1 and select the saved public model ID."],
-  ];
-  $("#profileSetupGuide").innerHTML = steps.map(([title, detail], index) => (
-    `<div class="setupstep ${done[index] ? "done" : index === current ? "current" : ""}"><b>${title}</b><small>${detail}</small></div>`
-  )).join("");
-}
-
 function renderLearnedProfiles() {
   const filter = $("#profileCatalogFilter").value.trim().toLowerCase();
   const capability = $("#profileCatalogCapability").value;
@@ -877,7 +950,43 @@ function renderLearnedProfiles() {
   }).join("") || `<div class="empty"><b>${available.length ? "No learned routes match this filter." : "No routes are available yet."}</b><small>${available.length ? "Clear the filters to see the learned routes. The complete discovery response remains available at /v1/models." : "Complete one successful direct provider request. The proxy adds its provider, model, capability, image key, and query controls here."}</small></div>`;
 }
 
+const IMAGE_PROFILE_SWITCHES = ["technical_repair","repair_prompt_rewrite","image_contract_repair","image_route_fallback","prompt_enhancement_enabled","image_prompt_vision"];
+
+function renderImagePresetChoices() {
+  for(const select of $$("[data-image-preset-choice]")){
+    const value=select.value;
+    select.replaceChildren(new Option("Use default",""),new Option("Off for this model","off"),
+      ...state.imageOutputProfiles.map(item=>new Option(item.label,item.id)));
+    select.value=[...select.options].some(item=>item.value===value)?value:"";
+  }
+}
+function syncProfileControls(form) {
+  const capability=form.elements.capability?.value || "";
+  const visible={image:capability.startsWith("images."),edit:capability==="images.edit",
+    text:["chat","responses","completions"].includes(capability)};
+  for(const block of $$("[data-profile-view]",form)) block.hidden=!visible[block.dataset.profileView];
+}
+window.addEventListener("tank-settings-saved",async()=>{
+  state.imageOutputProfiles=(await api("/api/v15/image-output-profiles")).items || [];
+  renderImagePresetChoices();
+});
+$("#profileForm").elements.capability.addEventListener("change",()=>syncProfileControls($("#profileForm")));
+const TEXT_APIS=["chat","responses","completions"];
+function profileTextApis(profile) {
+  const cap=profile.capability;
+  if(!TEXT_APIS.includes(cap))return [];
+  return [...new Set([cap,...(profile.query_controls?.native_text_apis || [])])];
+}
 function setTransportControls(form, controls = {}) {
+  syncProfileControls(form);
+  const declared=new Set(controls.native_text_apis || []);
+  for(const cap of TEXT_APIS)form.elements["native_"+cap].checked=declared.has(cap);
+  form.elements.vision_input.value=typeof controls.vision_input==="boolean"?String(controls.vision_input):"";
+  if(form.elements.image_output_profile)form.elements.image_output_profile.value=controls.image_output_profile || "";
+  for (const key of IMAGE_PROFILE_SWITCHES) {
+    if (form.elements[key]) form.elements[key].value = typeof controls[key] === "boolean" ? String(controls[key]) : "";
+  }
+  if (form.elements.image_ack_mode) form.elements.image_ack_mode.value = controls.image_ack_mode || "";
   for (const key of EXIF_INPUTS) {
     if (form.elements["exif_"+key]) form.elements["exif_"+key].value = controls.output_exif?.[key] || "";
   }
@@ -904,6 +1013,20 @@ function setTransportControls(form, controls = {}) {
 
 function transportControlsFromForm(form, controls) {
   const result = {...(controls || {})};
+  const preset=form.elements.image_output_profile;
+  if(preset?.value) result.image_output_profile=preset.value;
+  else delete result.image_output_profile;
+  for (const key of IMAGE_PROFILE_SWITCHES) {
+    const field = form.elements[key];
+    if (!field) continue;
+    if (field.value) result[key] = field.value === "true";
+    else delete result[key];
+  }
+  if (form.elements.image_ack_mode) {
+    const acknowledgement = form.elements.image_ack_mode.value;
+    if (acknowledgement) result.image_ack_mode = acknowledgement;
+    else delete result.image_ack_mode;
+  }
   if (form.elements.output_format_mode) {
     const format = form.elements.output_format_mode.value;
     delete result.return_format; delete result.return_passthrough;
@@ -933,6 +1056,7 @@ const ROUTER_CAPABILITIES = [
   ["chat", "Chat", ["chat", "responses", "completions"]],
   ["vision", "Vision chat", ["chat", "responses", "completions"]],
   ["embeddings", "Embeddings", ["embeddings"]],
+  ["decisions", "Decisions", ["decisions"]],
   ["images.generate", "Image generation", ["images.generate"]],
   ["images.edit", "Image editing", ["images.edit"]],
   ["video.generate","Video generation",["video.generate"]],
@@ -958,10 +1082,13 @@ function renderModelRouters() {
     {id:"local:audio:moonshine-tts", capability:"audio.speech", display_name:"Moonshine TTS", provider_slug:"Local audio", provider_model:"moonshine-tts"},
     {id:"local:audio:pocket-tts", capability:"audio.speech", display_name:"Pocket TTS", provider_slug:"Local audio", provider_model:"pocket-tts"},
     {id:"local:audio:edge-tts", capability:"audio.speech", display_name:"Edge TTS", provider_slug:"Local audio", provider_model:"edge-tts"},
+    {id:"local:decisions:rules",capability:"decisions",display_name:"Tank rules",provider_slug:"Built in",provider_model:"tank-decisions"},
     {id:"local:embeddings:minilm", capability:"embeddings", display_name:"MiniLM embeddings", provider_slug:"Local vector", provider_model:"sentence-transformers/all-MiniLM-L6-v2"},
   ];
   $("#routerBindings").innerHTML = ROUTER_CAPABILITIES.map(([key, label, caps]) => {
-    const choices = state.profiles.filter((profile) => profile.enabled && caps.includes(profile.capability))
+    const choices = state.profiles.filter(profile => profile.enabled &&
+      (key==="vision" ? (profile.query_controls?.vision_input===true || (bindings[key] || []).map(String).includes(String(profile.id)))
+        && TEXT_APIS.includes(profile.capability) : caps.includes(profile.capability)))
       .map((profile) => ({...profile, route_value:String(profile.id), source_label:profile.provider_slug}))
       .concat(localChoices.filter((item) => caps.includes(item.capability)).map((item) => ({...item, route_value:item.id, source_label:item.provider_slug})));
     const selected = new Set((bindings[key] || []).map(String));
@@ -971,12 +1098,15 @@ function renderModelRouters() {
         '<span>' + esc(profile.display_name || profile.public_id) + '<small>' + esc(profile.source_label) + ' / ' + esc(profile.provider_model) + '</small></span></label>').join("") ||
         '<small>No saved profiles for this capability.</small>') + '</fieldset>';
   }).join("");
+  const policy=state.modelRouters.find(item=>String(item.id)===form.elements.id.value)?.policy || {};
+  if(window.TankRoutingRules.modelId()!==form.elements.id.value)window.TankRoutingRules.reset(policy);
+  else window.TankRoutingRules.sync();
   $("#modelRouterForm button[type=submit]").disabled = !editable;
   $("#modelRouterList").innerHTML = state.modelRouters.map((item) => {
     const routes = Object.entries(item.bindings || {}).map(([cap, ids]) => cap + ': ' + ids.length).join(' · ');
     return '<div class="listrow"><div><b>' + esc(item.display_name || item.public_id) + '</b><small>' + esc(item.public_id) + '</small></div>' +
       '<div><span class="badge ' + (item.enabled ? "ok" : "warn") + '">' + (item.ai_routing_enabled ? "AI routing" : "First saved route") + '</span><small>' + esc(routes || "No routes") + '</small></div>' +
-      '<div class="actions">' + (editable ? '<button type="button" data-edit-router-tree="' + item.id + '">Edit</button><button class="danger" type="button" data-delete-router-tree="' + item.id + '">Delete</button>' : "") + (state.user.role === "admin" ? '<button type="button" data-model-keys="router:' + item.id + '">API keys</button><button type="button" data-share-router="' + item.id + '">Global visibility</button>' : "") + '</div></div>';
+      '<div class="actions">' + (editable ? '<button type="button" data-compose-router="'+item.id+'">Edit endpoints</button><button type="button" data-edit-router-tree="' + item.id + '">Edit</button><button class="danger" type="button" data-delete-router-tree="' + item.id + '">Delete</button>' : "") + (state.user.role === "admin" ? '<button type="button" data-model-keys="router:' + item.id + '">API keys</button><button type="button" data-share-router="' + item.id + '">Global visibility</button>' : "") + '</div></div>';
   }).join("") || '<div class="empty"><b>No named router models yet.</b><small>Save a name and select one or more routes for the capabilities you want to expose.</small></div>';
 }
 function renderProfiles() {
@@ -987,11 +1117,40 @@ function renderProfiles() {
   const editable = state.user.role !== "viewer";
   $("#profileForm button[type=submit]").disabled = !state.accounts.length;
   $("#providerAccountRequired").hidden = Boolean(state.accounts.length);
-  $("#profileList").innerHTML = state.profiles.map((profile) => `<div class="listrow"><div><b>${esc(profile.public_id)}</b><small>${esc(profile.display_name)}</small></div><div><span class="badge ${profile.enabled ? "ok" : "warn"}">${esc(profile.capability)}</span><small>${esc(profile.provider_slug)} · ${esc(profile.provider_model)}${profile.image_key ? ` · imgkey=${esc(profile.image_key)}` : ""}</small></div><div class="actions">${editable ? `<button type="button" data-edit-profile="${profile.id}">Edit</button>` : ""}<button type="button" data-detail-profile="${profile.id}">JSON</button>${editable ? `<button class="danger" type="button" data-delete-profile="${profile.id}">Delete</button>` : ""} ${state.user.role==="admin"?`<button type="button" data-model-keys="profile:${profile.id}">API keys</button>`:""}</div></div>`).join("") || `<div class="empty"><b>No model profiles are saved for this account.</b><small>Choose Use route below. The form will load the working provider model, capability, image key, and query parameters.</small></div>`;
-  renderProfileSetupGuide();
+  renderSavedModelCards(editable);
   renderLearnedProfiles();
   renderModelRouters();
 }
+
+function renderSavedModelCards(editable=state.user?.role!=="viewer") {
+  const groups=new Map();
+  const term=$("#savedCloudModelSearch").value.trim().toLowerCase();
+  for(const profile of state.profiles){
+    if(profile.query_controls?.router_component)continue;
+    const key=profile.public_id.toLowerCase();
+    if(!groups.has(key))groups.set(key,[]);
+    groups.get(key).push(profile);
+  }
+  $("#profileList").innerHTML=[...groups.values()].filter(rows=>rows.some(row=>
+    [row.public_id,row.display_name,row.provider_slug,row.provider_model].join(" ").toLowerCase().includes(term))).map(rows=>{
+    const first=rows[0];
+    const caps=[...new Set(rows.flatMap(row=>profileTextApis(row).length?profileTextApis(row):[row.capability]))];
+    if(rows.some(row=>row.query_controls?.vision_input===true))caps.push("vision");
+    const sources=[...new Set(rows.map(row=>row.provider_slug+" / "+row.provider_model))].join(" · ");
+    const editActions=row=>'<button type="button" data-edit-profile="'+row.id+'">Edit '+esc(cloudCaps[row.capability] || row.capability)+
+      '</button><button type="button" class="danger" data-delete-profile="'+row.id+'">Delete route</button>';
+    const settings=rows.length===1 ? '<button type="button" data-edit-profile="'+first.id+'">Edit</button>'+
+      '<button type="button" class="danger" data-delete-profile="'+first.id+'">Delete</button>'
+      : '<details><summary>Route settings</summary>'+rows.map(editActions).join("")+'</details>';
+    const keys=state.user?.role==="admin"?'<button type="button" data-model-keys="profile:'+first.id+'">API keys</button>':"";
+    return '<div class="listrow"><div><b>'+esc(first.display_name || first.public_id)+'</b><small>'+esc(first.public_id)+'</small></div>'+
+      '<div><small>'+esc(caps.map(cap=>cap==="vision"?"Vision":cloudCaps[cap] || cap).join(" · "))+
+      '</small><small>'+esc(sources)+'</small></div><div class="actions"><button type="button" data-test-profile="'+first.id+
+      '">Playground</button><button type="button" data-check-model="'+esc(first.public_id)+'">Check routes</button>'+
+      (editable?settings:"")+keys+'</div></div>';
+  }).join("") || '<div class="empty">No saved models match.</div>';
+}
+$("#savedCloudModelSearch").addEventListener("input",()=>renderSavedModelCards());
 
 function fillProfileFromCatalog(item) {
   if (!item) return;
@@ -1015,8 +1174,19 @@ function fillProfileFromCatalog(item) {
   if (!$("#cloudProfileDialog").open) $("#cloudProfileDialog").showModal();
 }
 
+function keyPermissionsLabel(key) {
+  const grants=[...(key.model_groups||[])];
+  if(key.individual_count)grants.push(key.individual_count+" individual");
+  return grants.length?grants.join(" · "):"No models assigned";
+}
+async function refreshKeySummary() {
+  const owner=selectedOwnerId();
+  const data=await api(scopedPath("/api/v15/router-keys"));
+  if(owner===selectedOwnerId()){state.keys=data.items;renderKeys()}
+}
 function renderKeys() {
-  $("#keyList").innerHTML = state.keys.map((key) => `<div class="listrow"><div><b>${esc(key.name)}</b><small>${esc(key.key_prefix)}…${esc(key.key_suffix)}</small></div><div><span class="badge ${key.active ? "ok" : "warn"}">${key.active ? "Active" : "Revoked/expired"}</span><small>${esc(key.inference_enabled ? "inference + read diagnostics" : (key.access_scope || "full"))} access · ${key.recoverable ? "encrypted recovery" : "legacy hash-only"}</small></div><div><small>Last used ${formatDate(key.last_used_at)} · expires ${key.expires_at ? formatDate(key.expires_at) : "never"}</small><button type="button" class="secondary" data-key-usage="${key.id}">Usage and limits</button><button type="button" class="secondary" data-model-access="${key.id}">Model access</button><button class="secondary" type="button" data-revoke-router-key="${key.id}" ${key.active ? "" : "disabled"}>Revoke</button></div></div>`).join("") || `<div class="empty">No router key exists.</div>`;
+  prepareKeyCreator();
+  $("#keyList").innerHTML = state.keys.map((key) => `<div class="listrow"><div><b>${esc(key.name)}</b><small>${esc(key.key_prefix)}…${esc(key.key_suffix)}</small></div><div><span class="badge ${key.active ? "ok" : "warn"}">${key.active ? "Active" : "Revoked/expired"}</span><small>${esc(key.inference_enabled ? "inference + read diagnostics" : (key.access_scope || "full"))} access · ${key.recoverable ? "encrypted recovery" : "legacy hash-only"}</small><small>${esc(keyPermissionsLabel(key))}</small></div><div><small>Last used ${formatDate(key.last_used_at)} · expires ${key.expires_at ? formatDate(key.expires_at) : "never"}</small><button type="button" class="secondary" data-key-usage="${key.id}">Usage and limits</button><button type="button" class="secondary" data-model-access="${key.id}">Model access</button>${key.active ? `<button class="secondary" type="button" data-revoke-router-key="${key.id}">Revoke</button>` : `<button class="secondary" type="button" data-remove-router-key="${key.id}">Remove</button>`}</div></div>`).join("") || `<div class="empty">No router key exists.</div>`;
   const ownAccount = selectedOwnerId() === Number(state.user?.id || 0);
   const picker = $("#keyPicker");
   const previous = picker.value;
@@ -1053,22 +1223,15 @@ function logPageButtons(total,size=25){
  $("#logPager").innerHTML='<div class="log-page-controls">'+parts.join("")+'</div><span class="log-page-summary">Page '+logPage+' of '+pages+' · '+(total?(logPage-1)*size+1:0)+'–'+Math.min(total,logPage*size)+' of '+total+'</span>';
  $$("#logPager [data-log-page]").forEach(b=>b.onclick=()=>{const n=Number(b.dataset.logPage);if(n<1||n>pages||n===logPage)return;logPage=n;loadLogs();$("#logToolbar").scrollIntoView({behavior:"smooth",block:"start"})});
 }
-function renderRequestLogRows(items){return items.map((item,i)=>{
- const status=item.status==="complete"?"ok":item.status==="failed"?"fail":"warn";
- const label=item.status==="complete"?(item.delivery?.receipt?"Client confirmed":item.delivery?.body_send_complete?"Response sent":"Provider complete · delivery not recorded"):item.status;
- const mediaItems=(item.retained_media_urls||item.retained_image_urls||[]).map((url,j)=>{
-  const u=artifactPath(url,item.retained_owner_id),m=item.retained_media?.[j]||{},name=String(m.name||u.split("/").pop()||""),ext=String(m.format||name.split(".").pop()||"").toLowerCase();
-  let preview;if(["mp3","wav","ogg","m4a","aac","flac"].includes(ext))preview='<audio class="log-audio-preview" controls preload="none" src="'+esc(u)+'"></audio>';
-  else if(["mp4","webm","mov","m4v","avi"].includes(ext))preview='<video class="log-video-preview" controls preload="metadata" muted playsinline src="'+esc(u)+'"></video>';
-  else preview='<button type="button" class="logthumb" data-media-url="'+esc(u)+'"><img src="'+esc(u)+'" alt="Generated output '+(j+1)+'" loading="lazy"></button>';
-  const download='<a class="log-action-link" href="'+esc(u)+'" download>Download media'+(j?' '+(j+1):'')+'</a>';
-  return {preview,download,caption:name+(m.width&&m.height?" · "+m.width+" × "+m.height:"")};
- });
- const media=mediaItems.map(x=>'<span class="log-media-item">'+x.preview+'<small class="log-caption">'+esc(x.caption)+'</small></span>').join("");
- const downloads=mediaItems.map(x=>x.download).join("");
- const ai=state.user?'<button type="button" class="secondary" data-log-analyze="'+esc(item.request_id)+'">AI review</button>':"";
- return '<article class="listrow"><div><b>'+esc(item.created_at_text||formatDate(item.created_at))+'</b><small>'+esc(item.request_id)+'</small></div><div><span class="badge '+status+'">'+esc(label)+'</span><small>'+esc(item.provider)+' · '+esc(item.endpoint)+'</small></div><div><b>'+esc(item.model)+'</b><small>'+esc(item.error||item.error_text||item.stage||"")+'</small><small class="log-caption">'+(item.target?"Target: "+esc(pretty(item.target)):"")+'</small></div><div><div class="logthumbs">'+media+'</div><small class="log-caption">'+(item.client_media||[]).map(m=>"Client: "+esc(pretty(m.base64||m.url||{}))+" · "+esc((m.channels||[]).join(", "))).join("; ")+'</small></div><div class="actions"><button type="button" data-log-index="'+i+'">Details / JSON</button>'+downloads+'<button type="button" class="secondary" data-log-export="'+i+'">Full JSON export</button>'+ai+'</div></article>';
-}).join("")||'<div class="empty">No logs match this filter.</div>'}
+function renderRequestLogRows(items) {
+  return items.map(item => {
+    const tone = item.status === "complete" ? "ok" : item.status === "failed" ? "fail" : "warn";
+    return '<details class="log-entry" data-request-id="'+esc(item.request_id)+'"><summary><span class="badge '+tone+'">'+esc(item.status)+'</span><b>'
+      +esc(item.model || "Request")+'</b><small>'+esc(item.provider || "Tank")+' · '+esc(item.endpoint)
+      +'</small><time>'+esc(item.created_at_text || formatDate(item.created_at))+'</time></summary>'
+      +'<div class="log-entry-body" aria-live="polite"></div></details>';
+  }).join("") || '<div class="empty">No logs match this filter.</div>';
+}
 function renderExternalLogRows(items){return items.map((item,i)=>{
  const failed=item.status==="failed",ai=state.user?.role==="admin"?'<button type="button" class="secondary" data-log-ai-context="'+i+'">AI review</button>':"";
  return '<article class="listrow"><div><b>'+esc(item.created_at_text||formatDate(item.created_at||item.created||Date.now()/1000))+'</b><small>'+esc(item.id||item.request_id||item.source||"")+'</small></div><div><span class="badge '+(failed?"fail":"ok")+'">'+esc(item.severity||item.status)+'</span><small>'+esc(item.category||item.source||"Log event")+'</small></div><div class="log-message">'+esc(String(item.message||item.category||"").slice(0,5000))+'</div><div class="actions"><button type="button" data-log-index="'+i+'">Details / JSON</button>'+ai+'</div></article>';
@@ -1083,7 +1246,7 @@ async function loadLogs(){
   let records=[],external=selected!=="requests";
   if(selected==="requests"){
    const query=String($("#logSearch").value||"").trim();
-   const data=await api(scopedPath("/api/v15/logs?status="+encodeURIComponent($("#logStatus").value)+"&sort="+encodeURIComponent($("#logSort").value)+"&limit=500&search="+encodeURIComponent(query)));
+   const data=await api(scopedPath("/api/v15/logs?status="+encodeURIComponent($("#logStatus").value)+"&sort="+encodeURIComponent($("#logSort").value)+"&limit=500&compact=true&search="+encodeURIComponent(query)));
    records=data.items||[];const cap=$("#logCapability").value;if(cap)records=records.filter(x=>logCapability(x)===cap);
   }else{
    let data={};
@@ -1097,12 +1260,38 @@ async function loadLogs(){
   const q=String($("#logSearch").value||"").trim().toLowerCase();if(external&&q)records=records.filter(x=>JSON.stringify(x).toLowerCase().includes(q));
   if(external&&$("#logStatus").value)records=records.filter(x=>x.status===$("#logStatus").value);
   const pages=Math.max(1,Math.ceil(records.length/25));logPage=Math.min(Math.max(1,logPage),pages);const items=records.slice((logPage-1)*25,logPage*25);
-  list.innerHTML=external?renderExternalLogRows(items):renderRequestLogRows(items);list._items=items;logPageButtons(records.length);
+  const sameRows = JSON.stringify(list._items || []) === JSON.stringify(items);
+  if (!sameRows || list.dataset.source !== selected) {
+    const openRows = new Map([...list.querySelectorAll(".log-entry[open]")].map(row => [row.dataset.requestId,row]));
+    if (external) list.innerHTML=renderExternalLogRows(items);
+    else {
+      const next=document.createElement("template");
+      next.innerHTML=renderRequestLogRows(items);
+      for (const row of [...next.content.children]) {
+        const old=openRows.get(row.dataset.requestId);
+        if (!old) continue;
+        old.querySelector("summary").innerHTML=row.querySelector("summary").innerHTML;
+        row.replaceWith(old);
+      }
+      list.replaceChildren(next.content);
+    }
+    list._items=items;
+    list.dataset.source=selected;
+  }
+  logPageButtons(records.length);
  }catch(e){list.innerHTML='<div class="empty">Could not load logs: '+esc(e.message)+'</div>'}finally{logLoading=false}
 }
 setInterval(()=>{if(state.activePage==="logs"&&!document.hidden&&($("#logSource")?.value||"requests")!=="requests"&&!logLoading)loadLogs()},5000);
 function renderLiveProgress(payload) {
   window.TankTasks?.syncRemote(payload);
+  const live=$("#liveRequestLines");
+  if (live) {
+    live.replaceChildren(...(payload.items || []).slice(0,12).map(item=>{
+      const line=document.createElement("li");
+      line.textContent=formatDate(item.updated_at)+" · "+item.status+" · "+item.provider+" / "+item.model+" · "+item.stage;
+      return line;
+    }));
+  }
   if (state.activePage === "logs" && ($("#logSource")?.value||"requests")==="requests" && !renderLiveProgress.pending) {
     renderLiveProgress.pending = setTimeout(() => { renderLiveProgress.pending = null; loadLogs().catch(console.error); }, 700);
   }
@@ -1194,13 +1383,6 @@ function renderProviders() {
   $("#providerList").innerHTML = state.providers.map((provider) => `<div class="listrow"><div><b>${esc(provider.display_name)}</b><small>${esc(provider.slug)}</small></div><div><span class="badge ${provider.enabled ? "ok" : "warn"}">${esc(provider.driver)}</span><small>${esc(provider.capabilities.join(", "))}</small></div><div class="actions"><button type="button" data-edit-provider="${provider.id}">Edit</button></div></div>`).join("");
 }
 
-function renderServices() {
-  $("#serviceList").innerHTML = state.services.map((service) => {
-    const health = service.health || {};
-    return `<article class="servicecard" data-service="${esc(service.slug)}"><header><div><h3>${esc(service.display_name)}</h3><small>Private router-managed engine</small></div><span class="badge ${health.online ? "ok" : service.last_status === "install_failed" ? "fail" : "warn"}">${health.online ? "Online" : esc(service.last_status)}</span></header><dl><dt>Installed</dt><dd>${service.installed ? "Yes" : "No"}</dd><dt>Process</dt><dd>${service.process_running ? "Running" : "Stopped"}</dd></dl><div class="actions"><button type="button" data-service-action="install">Install</button><button type="button" data-service-action="start">Start</button><button class="danger" type="button" data-service-action="stop">Stop</button><button class="secondary" type="button" data-service-action="log">Log</button></div></article>`;
-  }).join("");
-}
-
 function renderModules() {
   $("#moduleList").innerHTML = state.modules.map((item) => `<div class="listrow"><div><b>${esc(item.path)}</b><small>${esc(item.area)} · ${item.size} bytes</small></div><div><small>${formatDate(item.updated_at)}</small></div><div class="actions"><button type="button" data-open-module="${esc(item.area)}" data-path="${esc(item.path)}">Open</button></div></div>`).join("") || `<div class="empty">No custom modules yet.</div>`;
 }
@@ -1243,7 +1425,7 @@ function resetForm(form) {
   form.reset();
   if (form.elements.id) form.elements.id.value = "";
   if (form.id === "accountForm") { form.elements.config.value = "{}"; if (form.elements.base_url) form.elements.base_url.value = ""; }
-  if (form.id === "modelRouterForm") { form.elements.route_instruction.value = ""; renderModelRouters(); }
+  if (form.id === "modelRouterForm") { form.elements.route_instruction.value = ""; renderModelRouters(); window.TankRoutingRules.reset(); }
   if (form.id === "profileForm") {
     form.elements.query_controls.value = "{}";
     form.elements.provider_params.value = "{}";
@@ -1269,48 +1451,196 @@ function resetForm(form) {
 
 function showDetail(title, value) {
   $("#detailSections").replaceChildren(); $("#detailBody").hidden = false;
+  $("#detailActions").replaceChildren(); $("#detailActions").hidden = true;
+  $("#copyDetail").hidden = false;
+  $("#copyDetail").textContent = "Copy full JSON";
   $("#detailTitle").textContent = title;
   $("#detailImages").hidden = true;
   $("#detailImages").innerHTML = "";
   $("#detailBody").textContent = typeof value === "string" ? value : pretty(value);
-  $("#detailDialog").showModal();
+  if (!$("#detailDialog").open) $("#detailDialog").showModal();
 }
 
 
-async function showLogDetail(item) {
-  let detail = null;
-  if (item?.retained_artifact) detail = await api(artifactPath(`/api/v15/artifacts/${encodeURIComponent(item.request_id)}`, item.retained_owner_id));
-  showDetail("Request trace — provider and client delivery", {request: item, retained: detail});
-  $("#detailBody").hidden = true;
-  const section = $("#detailSections");
-  const capability = item.request_capture?.capability || ({
-    speech: "audio.speech", transcription: "audio.transcribe", transcribe: "audio.transcribe",
-    translation: "audio.translate", translate: "audio.translate", video: "video.generate",
-    create: "images.generate", generation: "images.generate", edit: "images.edit"
-  })[item.endpoint] || item.endpoint || "unknown";
-  const imageRequest = capability === "images.generate" || capability === "images.edit";
-  const preparation = imageRequest
-    ? {prompt: item.prompt, source: item.source, target: item.target}
-    : {capability, request_text: item.prompt || "", input_media: item.source, expected_output: item.target};
-  const blocks = [
-    [`Client input · ${capability}`, item.request_capture || item.input],
-    [imageRequest ? "Prepared prompt and image target" : `Prepared ${capability} request`, preparation],
-    ["Actual provider submissions / retries", item.provider_attempts || detail?.transport?.provider_to_proxy?.request],
-    ["Provider response", item.provider_result || detail?.transport?.provider_to_proxy?.response],
-    ["Client response JSON", item.return || detail?.transport?.proxy_to_client?.response],
-    ["Client conversion metadata", detail?.transport?.proxy_to_client?.media],
-    ["HTTP delivery evidence", item.delivery || {}],
-    ["Errors", item.error || item.error_text || {}]
-  ];
-  blocks.forEach(([title, value]) => section.append(TankMedia.section(title, value, title === "Errors" && Boolean(item.error || item.error_text))));
-  (detail?.image_urls || []).forEach((url, index) => {
-    const figure = document.createElement("figure"); const file = detail.files?.[index] || {};
-    figure.append(TankMedia.element(artifactPath(url, item.retained_owner_id)));
-    const caption = document.createElement("figcaption");
-    caption.textContent = `Provider original: ${file.name || ""} · ${file.width || "?"} × ${file.height || "?"} · ${file.megapixels || "?"} MP`;
-    figure.append(caption); $("#detailImages").append(figure);
+const LOG_STAGE_LABELS = {
+  audio_request_received:"Request received", queued_audio_worker:"Waiting for audio worker",
+  transcribing_voice_reference:"Transcribing voice reference", loading_voice:"Loading voice",
+  recognizing_speech:"Recognizing speech", synthesizing_speech:"Synthesizing speech",
+  encoding_audio:"Encoding audio", audio_provider_completed:"Audio is ready",
+  response_sent:"Response sent", client_transport_interrupted:"Connection interrupted",
+};
+
+function stageLabel(stage) {
+  return LOG_STAGE_LABELS[stage] || String(stage || "").replaceAll("_"," ");
+}
+
+function logMediaButton(file, index, count) {
+  const wrapper = document.createElement("div");
+  wrapper.className = "log-media-control";
+  const trigger = document.createElement("button");
+  trigger.type = "button";
+  trigger.className = "secondary";
+  trigger.textContent = count>1 ? "Media "+(index+1) : "Media";
+  trigger.setAttribute("aria-expanded", "false");
+  const preview = document.createElement("div");
+  preview.className = "log-media-flyout";
+  preview.hidden = true;
+  const url = scopedPath(file.url);
+  const isImage = /\.(?:png|jpe?g|webp|avif|gif|bmp)$/i.test(file.name);
+  let asset, hideTimer;
+  function openPreview() {
+    clearTimeout(hideTimer);
+    if (!asset) {
+      asset = isImage ? document.createElement("img") : TankMedia.element(url);
+      if (isImage) {
+        asset.alt = file.name;
+        asset.src = url+(url.includes("?") ? "&" : "?")+"thumbnail=512";
+      } else {
+        asset.preload = "none";
+      }
+      preview.prepend(asset);
+    }
+    preview.hidden = false;
+    trigger.setAttribute("aria-expanded","true");
+  }
+  function hidePreview() {
+    preview.hidden = true;
+    trigger.setAttribute("aria-expanded","false");
+    if (asset?.pause) asset.pause();
+  }
+  trigger.addEventListener("pointerenter",event => { if (event.pointerType==="mouse") openPreview(); });
+  wrapper.addEventListener("pointerenter",() => clearTimeout(hideTimer));
+  wrapper.addEventListener("pointerleave",event => {
+    if (event.pointerType==="mouse") hideTimer=setTimeout(hidePreview,180);
   });
-  $("#detailImages").hidden = !(detail?.image_urls || []).length;
+  wrapper.addEventListener("focusout",event => { if (!wrapper.contains(event.relatedTarget)) hidePreview(); });
+  wrapper.addEventListener("keydown",event => { if (event.key==="Escape") {hidePreview();trigger.focus();} });
+  trigger.onclick = event => {
+    if (event.pointerType !== "mouse" && preview.hidden) openPreview();
+    else TankMedia.open(url);
+  };
+  const actions = document.createElement("div");
+  actions.className = "formactions";
+  const full = document.createElement("button");
+  full.type = "button";
+  full.textContent = "Open full size";
+  full.onclick = () => TankMedia.open(url);
+  const download = document.createElement("a");
+  download.className = "log-action-link";
+  download.href = url;
+  download.download = file.name || "";
+  download.textContent = "Download";
+  actions.append(full,download);
+  preview.append(actions);
+  wrapper.append(trigger,preview);
+  return wrapper;
+}
+
+async function showLogDetail(item, container) {
+  if (container.dataset.loaded === "true") return;
+  container.textContent = "Loading request summary…";
+  const id = item.request_id;
+  const path = "/api/v15/logs/"+encodeURIComponent(id);
+  try {
+    const trace = await api(scopedPath("/api/v15/log-summary/"+encodeURIComponent(id)));
+    if (!container.isConnected) return;
+    container.dataset.loaded = "true";
+    container.replaceChildren();
+    const headline = document.createElement("div");
+    headline.className = "log-expanded-heading";
+    const title = document.createElement("h3");
+    title.textContent = trace.model || item.model || "Request";
+    const meta = document.createElement("small");
+    meta.textContent = [trace.provider,trace.endpoint,formatDate(trace.created_at)].filter(Boolean).join(" · ");
+    headline.append(title,meta);
+    const actions = document.createElement("div");
+    actions.className = "log-expanded-actions";
+    const response = document.createElement("div");
+    response.className = "log-expanded-result";
+    const summary = document.createElement("dl");
+    summary.className = "log-expanded-summary";
+    const facts = [["Outcome",trace.status],["Stage",stageLabel(trace.stage)],["HTTP",trace.delivery?.http_status],
+      ["Requested size",trace.target?.size],["Request ID",id]];
+    for (const [label,value] of facts.filter(([,value]) => value !== undefined && value !== null && value !== "")) {
+      const group=document.createElement("div"), term=document.createElement("dt"), valueNode=document.createElement("dd");
+      term.textContent=label;valueNode.textContent=value;
+      if (label==="Request ID") valueNode.className="log-request-id";
+      group.append(term,valueNode); summary.append(group);
+    }
+    if (trace.error_text) {
+      const error=document.createElement("p");
+      error.className="log-expanded-error";
+      error.textContent=trace.error_text;
+      response.append(error);
+    }
+    function action(label,fn) {
+      const button=document.createElement("button");
+      button.type="button";
+      button.className="secondary";
+      button.textContent=label;
+      button.onclick=async () => {
+        button.disabled=true;
+        try {await fn(button);} catch(error) {toast(error.message,true);}
+        finally {button.disabled=false;button.textContent=label;}
+      };
+      actions.append(button);
+    }
+    for (const [index,file] of (trace.media || []).entries()) actions.append(logMediaButton(file,index,trace.media.length));
+    if(trace.endpoint==="audio.speech" && String(trace.provider || "").startsWith("local-") && trace.status==="complete") {
+      action("Play speech preview",async()=>{
+        const result=await fetch("/api/local-audio/speech/requests/"+encodeURIComponent(id));
+        if(!result.ok)throw Error("This preview is unavailable or expired.");
+        const player=document.createElement("audio");
+        const url=URL.createObjectURL(await result.blob());
+        player.controls=true;player.src=url;
+        player.addEventListener("loadeddata",()=>URL.revokeObjectURL(url),{once:true});
+        response.querySelector("audio[data-log-preview]")?.remove();
+        player.dataset.logPreview="";response.prepend(player);
+        await player.play().catch(()=>{});
+      });
+    }
+    let fullTrace;
+    const payload = () => fullTrace || (fullTrace=api(scopedPath(path)).catch(error=>{fullTrace=null;throw error;}));
+    action("Payloads",async () => {
+      let existing=response.querySelector(".log-expanded-payloads");
+      if (existing) { existing.remove(); return; }
+      const detail=await payload();
+      existing=document.createElement("div");
+      existing.className="log-expanded-payloads";
+      for (const [label,value] of [["Client request",detail.request_capture || detail.input],
+        ["Provider submissions",detail.provider_attempts],["Provider response",detail.provider_result],
+        ["Client response",detail.return],["HTTP delivery",detail.delivery]]) {
+        if (value !== undefined && value !== null) existing.append(TankMedia.section(label,value));
+      }
+      response.append(existing);
+    });
+    action("Export log",async button=>downloadFullLogTrace(item,button,await payload()));
+    action("AI review",async button=>{
+      button.textContent="Reviewing…";
+      const task=window.TankTasks?.begin("AI reviewing request",{page:"logs",requestId:id});
+      task?.progress("Checking the trace and available media");
+      const output=document.createElement("section");
+      output.className="log-inline-review";
+      output.setAttribute("role","status");
+      output.textContent="Reviewing this request…";
+      response.querySelector(".log-inline-review")?.remove();
+      response.prepend(output);
+      try {
+        const result=await api(scopedPath(path+"/diagnose"),{method:"POST",body:scopedBody({include_media:true}), taskLabel:false});
+        const heading=document.createElement("h4"), answer=document.createElement("p");
+        heading.textContent="AI review";
+        answer.textContent=result.answer || "The configured model returned no explanation.";
+        output.replaceChildren(heading,answer);
+        task?.complete("Review ready in this log entry");
+      } catch(error) {
+        output.textContent=error.message;task?.fail(error.message);
+      }
+    });
+    if (state.user?.role==="admin") action("Fix it",()=>window.TankRepair.fromLog(id));
+    container.append(headline,summary,actions,response);
+  } catch(error) {
+    container.textContent="Could not load this request. "+error.message;
+  }
 }
 
 function clearKeyOutput() {
@@ -1347,10 +1677,38 @@ document.addEventListener("click", async (event) => {
   if (!button) return;
   if (button.dataset.authRequired && !state.user) { openAuthDialog(); return; }
   try {
+    if (button.hasAttribute("data-route-checks")) await openRouteChecks();
+    if (button.dataset.checkModel) await openRouteChecks(button.dataset.checkModel);
+    if (button.hasAttribute("data-open-composition")) {
+      if(!state.profiles.length || !state.accounts.length)await loadPrivateData(false);
+      window.TankCombined.open(button.closest("#decisionsStudio") ?
+        {source:{decisions:{profile_id:"local:decisions:rules"}}}:undefined);
+    }
+    if (button.dataset.composeRouter) window.TankCombined.open({id:button.dataset.composeRouter});
+    if (button.dataset.routingHelp) {
+      $("#askInternalAI").click();
+      $("#assistantForm [name=message]").value="Help with "+button.dataset.routingHelp+".";
+    }
+    if (button.hasAttribute("data-add-upstream-model")) {
+      if (!state.user) {openAuthDialog();return;}
+      if(!state.accounts.length)await loadPrivateData(false);
+      const accounts=state.accounts.filter(account=>account.enabled);
+      if (!accounts.length) {
+        switchPage("cloud");$("#page-cloud [data-panel=accounts]").click();
+        toast("Save a provider connection to discover its models.");
+      } else {
+        openCloudCatalog(String(accounts[0].id));
+      }
+    }
     if (button.dataset.copy) copyText($(`#${CSS.escape(button.dataset.copy)}`).textContent);
     if (button.dataset.guide) renderGuide(button.dataset.guide);
+    if (button.dataset.endpointDetail) {
+      const [group,index] = button.dataset.endpointDetail.split(":");
+      openEndpointDetail(guides[group][Number(index)]);
+    }
     if (button.dataset.page) {
       const modelSection = button.dataset.modelSection;
+      if(button.dataset.page==="playground" && !button.dataset.studio && !button.closest("#primaryTabs"))TankStudio.openStudio("models");
       switchPage(button.dataset.page, !modelSection);
       if (modelSection) requestAnimationFrame(() => document.getElementById(modelSection)?.scrollIntoView({behavior: "smooth", block: "start"}));
       closeSidebarAfterNavigation();
@@ -1359,17 +1717,32 @@ document.addEventListener("click", async (event) => {
       state.auditTab = button.dataset.auditTab;
       renderAudit(state.audit, state.apiRequests, state.auditEvents);
     }
+    if (button.dataset.testProfile) {
+      state.playgroundProfileId = button.dataset.testProfile;
+      button.closest("dialog")?.close();
+      TankStudio.openStudio("models");
+      renderPlayground();
+    }
     if (button.dataset.openWorkPanel) {
       const name = button.dataset.openWorkPanel;
-      const page = ["accounts","profiles"].includes(name) ? "cloud" : "workspace";
+      const page = ["accounts","discover","profiles","router-models","learned","llm"].includes(name) ? "cloud" : "workspace";
       switchPage(page);
       const scope = $("#page-" + page);
+      if(page==="workspace")TankStudio.workspace(name);
       $$("[data-panel]",scope).forEach(item => item.classList.toggle("active",item.dataset.panel === name));
       $$("[data-work-panel]",scope).forEach(panel => panel.classList.toggle("active",panel.dataset.workPanel === name));
     }
     if (button.dataset.focusPair || button.hasAttribute("data-open-pair")) $("#pairedMediaDialog").showModal();
     if (button.hasAttribute("data-close-pair")) $("#pairedMediaDialog").close();
+    if (button.hasAttribute("data-open-image-settings")) {
+      if(state.user?.role==="admin") {
+        button.closest("dialog")?.close();
+        switchPage("admin");
+        $("#page-admin [data-panel=image-presets]").click();
+      }
+    }
     if (button.hasAttribute("data-open-internal-llm")) {
+      button.closest("dialog")?.close();
       switchPage("cloud");
       $("#page-cloud [data-panel=llm]").click();
     }
@@ -1382,11 +1755,15 @@ document.addEventListener("click", async (event) => {
     if (button.dataset.panel === "llm") loadHelperDiscovery();
     if (button.dataset.panel) {
       const page = button.closest(".consolepage");
+      if(page.id==="page-workspace")TankStudio.workspace(button.dataset.panel);
       $$('[data-panel]', page).forEach((item) => item.classList.toggle("active", item === button));
       $$('[data-work-panel]', page).forEach((panel) => panel.classList.toggle("active", panel.dataset.workPanel === button.dataset.panel));
     }
     if (button.dataset.reset) resetForm($(`#${button.dataset.reset}`));
-    if (button.dataset.useCatalogRoute) fillProfileFromCatalog(catalogItem(button.dataset.useCatalogRoute));
+    if (button.dataset.useCatalogRoute) {
+      switchPage("cloud");$("#page-cloud [data-panel=profiles]").click();
+      fillProfileFromCatalog(catalogItem(button.dataset.useCatalogRoute));
+    }
     if (button.dataset.copyCatalogUri) copyText(directRouteUri(catalogItem(button.dataset.copyCatalogUri)));
     if (button.dataset.detailCatalogRoute) showDetail("Learned route", catalogItem(button.dataset.detailCatalogRoute));
     if (button.dataset.removeQueryParam) {
@@ -1478,7 +1855,7 @@ document.addEventListener("click", async (event) => {
         await loadPrivateData(); toast("Model profile deleted");
       }
     }
-    if (button.dataset.logIndex !== undefined) { const item=$("#logList")._items[Number(button.dataset.logIndex)]; if(item?.kind==="external") showDetail((item.category||"Log")+" · "+(item.created_at_text||""),item.detail||item); else if(item) await showLogDetail(item); }
+    if (button.dataset.logIndex !== undefined) { const item=$("#logList")._items[Number(button.dataset.logIndex)]; if(item?.kind==="external") showDetail((item.category||"Log")+" · "+(item.created_at_text||""),item.detail||item);  }
     if (button.dataset.logDiagnose) {
       const requestId = button.dataset.logDiagnose;
       button.disabled = true; button.textContent = "Analyzing…";
@@ -1509,20 +1886,6 @@ document.addEventListener("click", async (event) => {
       form.elements.capabilities.value = pretty(item.capabilities);
       form.elements.config_schema.value = pretty(item.config_schema);
       form.elements.enabled.checked = item.enabled;
-    }
-    if (button.dataset.serviceAction) {
-      const card = button.closest("[data-service]");
-      const slug = card.dataset.service;
-      const action = button.dataset.serviceAction;
-      if (action === "log") {
-        const data = await api(`/api/v15/admin/services/${encodeURIComponent(slug)}/log?lines=300`);
-        showDetail(`${slug} log`, data.log || "No log output.");
-      } else {
-        const body = action === "configure" ? {base_url: $("[data-service-base]", card).value, config: JSON.parse($("[data-service-config]", card).value || "{}") } : {};
-        button.disabled = true;
-        await api(`/api/v15/admin/services/${encodeURIComponent(slug)}/${action}`, {method: "POST", body});
-        await loadAdminData(); toast(`${slug}: ${action} complete`);
-      }
     }
     if (button.dataset.openModule) {
       const data = await api(`/api/v15/admin/modules/file?area=${encodeURIComponent(button.dataset.openModule)}&path=${encodeURIComponent(button.dataset.path)}`);
@@ -1592,13 +1955,16 @@ $("#modelRouterForm").addEventListener("submit", async (event) => {
       rate_limit_window_seconds: Number(form.elements.rate_limit_window_seconds.value || 300),
       cloud_exposed: form.elements.cloud_exposed.checked,
       route_instruction: form.elements.route_instruction.value,
+      policy:window.TankRoutingRules.read(),
       bindings,
     };
-    await api("/api/v15/model-routers", {method: "POST", body: scopedBody(body)});
+    const saved=await api("/api/v15/model-routers", {method:"POST",body:scopedBody(body),taskLabel:"Save combined model"});
+    const check=await api(scopedPath("/api/v15/model-checks?public_id="+encodeURIComponent(saved.public_id)));
+    const issues=(check.items || []).filter(item=>item.status!=="configured");
     resetForm(form);
     $("#routerModelDialog").close();
     await loadPrivateData(false);
-    toast("Router model saved");
+    toast(issues.length ? "Saved with "+issues.length+" route check issue(s)." : "Saved and checked model bindings",Boolean(issues.length));
   } catch (exc) { error.textContent = exc.message; }
 });
 
@@ -1607,6 +1973,14 @@ $("#profileForm").addEventListener("submit", async (event) => {
   try {
     if (!Number(form.elements.provider_account_id.value)) throw new Error("Add and select a provider account before saving this model profile.");
     const queryControls = transportControlsFromForm(form, formJson(form, "query_controls"));
+    if(TEXT_APIS.includes(form.elements.capability.value)){
+      queryControls.native_text_apis=[...new Set([form.elements.capability.value,
+        ...TEXT_APIS.filter(cap=>form.elements["native_"+cap].checked)])];
+      if(form.elements.vision_input.value)queryControls.vision_input=form.elements.vision_input.value==="true";
+      else delete queryControls.vision_input;
+    }else{
+      delete queryControls.native_text_apis;delete queryControls.vision_input;
+    }
     const preservedExif = {...queryControls.output_exif};
     for (const key of EXIF_INPUTS) delete preservedExif[key];
     const exif = {...preservedExif,...exifFromForm(form)};
@@ -1619,14 +1993,18 @@ $("#profileForm").addEventListener("submit", async (event) => {
     if (cacheSeconds > 0) queryControls.text_cache_seconds = cacheSeconds; else delete queryControls.text_cache_seconds;
     if (compactMessages > 0) queryControls.context_compact_messages = compactMessages; else delete queryControls.context_compact_messages;
     const body = {id: form.elements.id.value || undefined, provider_account_id: Number(form.elements.provider_account_id.value), public_id: form.elements.public_id.value, display_name: form.elements.display_name.value, provider_model: form.elements.provider_model.value, capability: form.elements.capability.value, endpoint_path: form.elements.endpoint_path.value, image_key: form.elements.image_key.value, media_guard_enabled:form.elements.media_guard_enabled.checked, query_controls: queryControls, provider_params: formJson(form, "provider_params"), ai_intercept_mode: form.elements.ai_intercept_mode.value, stream_policy: form.elements.stream_policy.value, rate_limit_count: Number(form.elements.rate_limit_count.value || 0), rate_limit_window_seconds: Number(form.elements.rate_limit_window_seconds.value || 300), cloud_exposed: form.elements.cloud_exposed.checked, imb_enabled: form.elements.imb_enabled.checked, enabled: form.elements.enabled.checked};
-    await api("/api/v15/model-profiles", {method: "POST", body: scopedBody(body)}); resetForm(form); $("#cloudProfileDialog").close(); await loadPrivateData(false); toast("Model profile saved");
+    const saved=await api("/api/v15/model-profiles",{method:"POST",body:scopedBody({...body,verify:true}),taskLabel:"Save and verify model"});
+    resetForm(form);$("#cloudProfileDialog").close();
+    await loadPrivateData(false);
+    await loadModelCatalog().catch(()=>{});
+    toast(saved.verification?.message || "Saved model");
   } catch (exc) { error.textContent = exc.message; }
 });
-async function loadProviderFields(form) {
+async function loadProviderFields(form, refresh=false) {
   const id = form.elements.provider_account_id.value;
   const model = form.elements.provider_model.value.trim();
   if (!id || !model) return {source:"Select an account and upstream model first.",properties:{},image_fields:[]};
-  const path = "/api/v15/provider-accounts/" + encodeURIComponent(id) + "/model-fields?model=" + encodeURIComponent(model) + "&capability=" + encodeURIComponent(form.elements.capability.value);
+  const path = "/api/v15/provider-accounts/" + encodeURIComponent(id) + "/model-fields?model=" + encodeURIComponent(model) + "&capability=" + encodeURIComponent(form.elements.capability.value) + (refresh ? "&refresh=true" : "");
   const schema = await api(scopedPath(path));
   window.TankFieldEditor.setSchema(form.elements.provider_params,schema.properties);
   if (schema.image_fields.length === 1 && !form.elements.image_key.value && form.elements.capability.value === "images.edit") {
@@ -1638,7 +2016,7 @@ $("#loadProviderFields").onclick = async () => {
   const status = $("#providerFieldsStatus");
   status.textContent = "Loading…";
   try {
-    const schema = await loadProviderFields($("#profileForm"));
+    const schema = await loadProviderFields($("#profileForm"),true);
     status.textContent = schema.source || "No published fields. Add a field or ask AI to fill the form.";
   } catch (error) { status.textContent = error.message; }
 };
@@ -1728,6 +2106,8 @@ $("#playgroundForm").addEventListener("submit", async (event) => {
   if (run.dataset.running) return;
   run.dataset.running = "1";
   run.disabled = true;
+  const runTask=window.TankTasks?.begin("Running Playground request",{page:"playground"});
+  runTask?.progress("Preparing inputs");
   if (playgroundMediaUrl) URL.revokeObjectURL(playgroundMediaUrl);
   playgroundMediaUrl = "";
   error.textContent = "";
@@ -1744,10 +2124,11 @@ $("#playgroundForm").addEventListener("submit", async (event) => {
     const providerParams = formJson(form, "provider_params");
     if (!queryControls || Array.isArray(queryControls) || typeof queryControls !== "object") throw new Error("Query controls must be a JSON object.");
     if (!providerParams || Array.isArray(providerParams) || typeof providerParams !== "object") throw new Error("Provider parameters must be a JSON object.");
-    const file = form.elements.attachment.files[0];
-    const field = form.elements.attachment_key.value.trim();
+    const file = form.elements.attachment.closest("label").hidden ? null : form.elements.attachment.files[0];
+    const field = form.elements.attachment_key.value.trim() ||
+      (form.elements.capability.value==="images.generate"?"images":"");
     if (file) {
-      if (!field) throw new Error("Enter the provider input field for the attachment.");
+      if (!field) throw new Error("Select the matching file field in Advanced provider setup.");
       const encoded = await fileAsDataUri(file);
       const plural = ["images", "image_input", "input_images", "reference_images", "image_references"].includes(field);
       payload[field] = plural ? [encoded] : encoded;
@@ -1772,19 +2153,21 @@ $("#playgroundForm").addEventListener("submit", async (event) => {
     }
     output.textContent = savedProfileId ? "Running through the selected profile..." : isLocalModel ? "Running the selected built-in local model..." : "Running the learned provider route...";
     const endpoint = (savedProfileId || isLocalModel) ? `/api/v15/playground/run?profile_id=${encodeURIComponent(selectedId)}` : "/api/v15/playground/run";
+    runTask?.progress("Waiting for inference");
     const response = await fetch(scopedPath(endpoint), {
       method: "POST",
       headers: {"content-type": "application/json", "x-csrf-token": state.csrf},
       body: JSON.stringify(payload),
     });
     const contentType = response.headers.get("content-type") || "";
-    let result, media;
+    let result, media, audioBlob;
     if (contentType.includes("application/json")) {
       result = await response.json();
     } else if (contentType.startsWith("text/")) {
       result = {content_type:contentType, text: await response.text()};
     } else {
       const blob = await response.blob();
+      if(contentType.startsWith("audio/"))audioBlob=blob;
       result = {binary: true, content_type: contentType, bytes: blob.size};
       const kind = contentType.split("/",1)[0];
       if (response.ok && ["audio","image","video"].includes(kind)) {
@@ -1798,7 +2181,12 @@ $("#playgroundForm").addEventListener("submit", async (event) => {
     TankMedia.renderResult(output, {status: response.status, ok: response.ok, result});
     if (media) output.prepend(media);
     const requestId = response.headers.get("x-request-id");
+    runTask?.attachRequest(requestId);
     const review = $("#playgroundReview");
+    const transcript=["audio.transcribe","audio.translate"].includes(payload._playground_capability) && result?.text;
+    if(response.ok && (audioBlob || transcript) && selectedOwnerId()===Number(state.user?.id)){
+      review.append(TankStudio.saveButton({blob:audioBlob,transcript,requestId,model:form.elements.provider_model.value}));
+    }
     if (requestId) {
       const log = document.createElement("button");
       log.type = "button"; log.textContent = "Open run log";
@@ -1814,6 +2202,7 @@ $("#playgroundForm").addEventListener("submit", async (event) => {
       review.append(log,ai);
     }
     if (!response.ok) throw new Error(result?.error?.message || result?.detail || `HTTP ${response.status}`);
+    runTask?.complete("Response ready in Playground");
     await TankMedia.acknowledge(response);
     if (!savedProfileId && !isLocalModel && draftRoute && form.elements.save_on_success.checked && playgroundCompleted(response, result)) {
       await saveSuccessfulPlaygroundDraft(form, draftRoute);
@@ -1821,6 +2210,7 @@ $("#playgroundForm").addEventListener("submit", async (event) => {
     }
     toast("Playground request completed");
   } catch (exc) {
+    runTask?.fail(exc.message || "Inference failed");
     error.textContent = exc.message;
     if (!output.textContent || output.textContent.startsWith("Running")) output.textContent = exc.message;
   } finally {
@@ -1888,30 +2278,6 @@ $("#themeToggle").addEventListener("click", () => {
   applyTheme(theme);
 });
 $("#refreshModelHub")?.addEventListener("click", () => loadModelCatalog().catch((error) => toast(error.message, true)));
-$("#installEmbeddingsModel")?.addEventListener("click", async (event) => {
-  const button = event.currentTarget;
-  button.disabled = true;
-  const task = window.TankTasks?.begin("Installing local MiniLM embeddings", {page:"models"});
-  try {
-    await api("/api/v15/admin/embeddings/install", {method:"POST", body:{}});
-    let value = await refreshEmbeddingInstallStatus();
-    while (value?.installing) {
-      task?.progress("Downloading model weights and checking the 384-dimension contract…");
-      await new Promise(resolve => setTimeout(resolve, 3000));
-      value = await refreshEmbeddingInstallStatus();
-    }
-    if (!value) throw new Error("Could not read embedding installation status.");
-    if (value.install_error) throw new Error(value.install_error);
-    task?.complete("Installed");
-    toast("Local MiniLM embeddings installed and verified.");
-  } catch (error) {
-    task?.fail(error.message);
-    toast(error.message, true);
-  } finally {
-    button.disabled = false;
-    refreshEmbeddingInstallStatus();
-  }
-});
 $("#refreshStatus").addEventListener("click", () => loadStatus(true));
 $("#queryFilter").addEventListener("input", renderQueryReference);
 $("#queryRouteFilter").addEventListener("input", renderQueryBuilder);
@@ -1957,11 +2323,13 @@ for (const name of ["provider_slug", "provider_account_id", "temporary_key", "pr
   $("#playgroundForm [name=" + name + "]").addEventListener(name === "temporary_key" || name === "provider_model" ? "input" : "change", renderPlayground);
 }
 $("#playgroundForm [name=capability]").addEventListener("change", (event) => {
+  const capability=event.target.value, form=event.target.form;
   if (!state.playgroundProfileId.startsWith("router:")) {
-    state.playgroundProfileId = "";
-    $("#playgroundForm [name=profile_id]").value = "";
+    const selected=state.profiles.find(profile=>String(profile.id)===state.playgroundProfileId);
+    const sibling=selected && state.profiles.find(profile=>profile.enabled && profile.public_id===selected.public_id && profile.capability===capability);
+    state.playgroundProfileId = sibling ? String(sibling.id) : "";
   }
-  applyPlaygroundCapabilityDefaults(event.target.value, true);
+  applyPlaygroundCapabilityDefaults(capability, true);
   renderPlayground();
 });
 $("#refreshCatalog").addEventListener("click", async () => {
@@ -1969,6 +2337,7 @@ $("#refreshCatalog").addEventListener("click", async () => {
   toast("Learned routes refreshed");
 });
 TankSettings.mount($("#operationalSettings"), api, "/api/v15/admin/operational-settings");
+TankImageSettings.mountPage($("#imagePresetsForm"), api, "/api/v15/admin/operational-settings");
 $("#copyDetail").onclick = () => TankMedia.copy($("#detailBody").textContent, $("#copyDetail"));
 document.addEventListener("click", event => { const button = event.target.closest("[data-media-url]"); if (button) TankMedia.open(button.dataset.mediaUrl); });
 document.addEventListener("pointerover", event => {
@@ -1984,7 +2353,7 @@ window.addEventListener("tank-edit-media", async event => {
     const response = await fetch(event.detail.url); if (!response.ok) throw new Error("The original media could not be loaded.");
     const blob = await response.blob(); if (!blob.type.startsWith("image/")) throw new Error("Only images can be attached to an image-edit request.");
     const transfer = new DataTransfer(); transfer.items.add(new File([blob], "retained-original." + (blob.type.split("/")[1] || "png"), {type: blob.type}));
-    switchPage("playground"); const form = $("#playgroundForm");
+    TankStudio.openStudio("models"); const form = $("#playgroundForm");
     form.elements.attachment.files = transfer.files;
     state.playgroundProfileId = ""; form.elements.profile_id.value = "";
     form.elements.capability.value = "images.edit"; applyPlaygroundCapabilityDefaults("images.edit", false);
@@ -1992,6 +2361,30 @@ window.addEventListener("tank-edit-media", async event => {
     toast("Original attached. Choose the edit model and prompt; nothing runs until you press Run.");
   } catch (error) { toast(error.message); }
 });
+$("#logList").addEventListener("toggle",event => {
+  const row = event.target;
+  if (row.matches(".log-entry[open]")) showLogDetail({request_id:row.dataset.requestId},row.querySelector(".log-entry-body"));
+},true);
+
+window.addEventListener("tank-open-task",async event=>{
+  const {page,requestId,tab,session}=event.detail;
+  if (page==="workspace" && tab==="repair-sessions") {window.TankRepair?.show(session);return;}
+  switchPage(page);
+  if(tab && page==="playground")TankStudio.openStudio(tab).catch(error=>toast(error.message,true));
+  if(tab && ["workspace","local-inference"].includes(page))$("#page-"+page+' [data-panel="'+CSS.escape(tab)+'"]')?.click();
+  if (requestId && page==="logs") {
+    $("#logSource").value="requests";
+    $("#logCapability").value="";
+    $("#logStatus").value="";
+    $("#logSearch").value=requestId;
+    logPage=1;
+    if (logLoading) await new Promise(resolve=>setTimeout(resolve,300));
+    await loadLogs();
+    const row = $("#logList .log-entry");
+    if (row?.dataset.requestId===requestId) { row.open=true;row.scrollIntoView({block:"start"}); }
+  }
+});
+
 $("#refreshLogs").addEventListener("click", loadLogs);
 $("#refreshMediaCache").addEventListener("click", () => loadMediaCache());
 $("#clearMediaCache").addEventListener("click", async () => {
@@ -2011,19 +2404,19 @@ $("#logSearch").addEventListener("input", () => {
   logSearchTimer = setTimeout(() => { logPage = 1; loadLogs(); }, 250);
 });
 function scrollLogEdge(edge) {
-  const rows = $$("#logList .listrow");
+  const rows = $$("#logList > *");
   const target = edge === "bottom" ? rows[rows.length - 1] : rows[0];
   if (target) target.scrollIntoView({behavior: "smooth", block: edge === "bottom" ? "end" : "start"});
   else window.scrollTo({top: edge === "bottom" ? document.documentElement.scrollHeight : 0, behavior: "smooth"});
 }
 $("#logToTop").addEventListener("click", () => scrollLogEdge("top"));
 $("#logToBottom").addEventListener("click", () => scrollLogEdge("bottom"));
-async function downloadFullLogTrace(item,button){
+async function downloadFullLogTrace(item,button,loadedTrace=null){
  if(!item?.request_id)return;
  button.disabled=true;const prior=button.textContent;button.textContent="Preparing…";
  try{
   const url=artifactPath("/api/v15/logs/"+encodeURIComponent(item.request_id),item.retained_owner_id);
-  const trace=await api(url);
+  const trace=loadedTrace || await api(url);
   const blob=new Blob([JSON.stringify(trace,null,2)],{type:"application/json"});
   const objectUrl=URL.createObjectURL(blob),link=document.createElement("a");
   link.href=objectUrl;link.download="tank-log-"+String(item.request_id).replace(/[^a-zA-Z0-9_-]/g,"_")+".json";
@@ -2079,10 +2472,11 @@ $("#newRouterKeyForm").addEventListener("submit", async (event) => {
   try {
     const data = await api("/api/v15/router-keys", {method:"POST", body:scopedBody({
       name:form.elements.name.value, access_scope:form.elements.access_scope.value,
-      expires_days:form.elements.expires_days.value ? Number(form.elements.expires_days.value) : null,
+      expires_days:Number(form.elements.expires_days.value),
+      group_ids:checkedGroupIds(form.querySelector("[data-new-key-groups]")),
       password:form.elements.password.value,
     })});
-    form.reset(); form.elements.name.value = "agent";
+    form.reset(); form.elements.name.value = "agent";delete form.dataset.owner;
     showKeyOutput(data.router_key, `New ${data.access_scope} key — copy it now`);
     const keys = await api(scopedPath("/api/v15/router-keys")); state.keys = keys.items || []; renderPrivate();
     toast("API key created.");
@@ -2090,6 +2484,134 @@ $("#newRouterKeyForm").addEventListener("submit", async (event) => {
   finally { button.disabled = false; button.textContent = "Create key"; }
 });
 const modelAccessDialog = $("#modelAccessDialog");
+const groupDialog=$("#groupEditor"), groupForm=$("form",groupDialog);
+let groupState=null, groupEpoch=0, keyEpoch=0, accessVersion=0;
+const checkedGroupIds = root=>Array.from(root.querySelectorAll("input:checked"),item=>Number(item.value));
+function accessCheck(text,value,checked,callback){
+  const row=document.createElement("label"), box=document.createElement("input");
+  box.type="checkbox";box.value=value;box.checked=checked;box.onchange=()=>callback?.(box.checked);
+  row.className="checkline";row.append(box,document.createTextNode(text));
+  return row;
+}
+function renderGroupChecks(root,groups,ids,callback){
+  root.replaceChildren(...groups.map(group=>accessCheck(group.name+" · "+group.models.length+" models",group.id,ids.includes(group.id),callback)));
+  if(!groups.length)root.textContent="No groups yet.";
+}
+function prepareKeyCreator(force=false){
+  const form=$("#newRouterKeyForm"), owner=String(selectedOwnerId());
+  const days=form.elements.expires_days, never=form.elements.never;
+  if(!state.user)return;
+  const changed=owner!==form.dataset.owner;
+  if(!changed && !force)return;
+  const root=$("[data-new-key-groups]",form), chosen=changed?[]:checkedGroupIds(root);
+  if(changed){
+    form.reset(); form.dataset.owner=owner;
+    days.value=selectedOwner()?.role==="admin"?"-1":"60";
+    never.checked=days.value==="-1";
+    never.onchange=()=>{days.value=never.checked?"-1":"60";days.setCustomValidity("")};
+    days.oninput=()=>{never.checked=days.value==="-1";days.setCustomValidity(days.value==="0"?"Choose at least one day, or -1 for never.":"")};
+    days.setCustomValidity("");
+  }
+  const epoch=++keyEpoch;
+  root.textContent="Loading groups…";
+  const submit=form.querySelector("[type=submit]");
+  submit.disabled=true;
+  api(scopedPath("/api/v15/model-groups")).then(data=>{
+    if(epoch!==keyEpoch || String(selectedOwnerId())!==owner)return;
+    renderGroupChecks(root,data.groups,chosen);
+    submit.disabled=state.user.role==="viewer";
+  }).catch(exc=>{
+    if(epoch!==keyEpoch)return;
+    delete form.dataset.owner;
+    root.textContent=exc.message;
+  });
+}
+function drawGroups(data,chosen){
+  const picker=groupForm.elements.group;
+  picker.replaceChildren(new Option("New group",""),...data.groups.map(g=>new Option(g.name+" · "+g.key_count+" keys",g.id)));
+  picker.value=chosen?String(chosen):"";
+  const status=groupForm.querySelector("[role=status]");
+  const remove=groupForm.querySelector("[data-delete-group]");
+  const search=groupForm.elements.search;
+  function select(){
+    const current=data.groups.find(row=>String(row.id)===picker.value);
+    status.textContent="";
+    search.value="";
+    remove.hidden=!current;
+    groupForm.elements.title.value=current?.name||"";
+    const ids=new Set(current?.models||[]);
+    const list=groupForm.querySelector("[data-members]");
+    function count(){
+      groupForm.querySelector("[data-group-count]").textContent=ids.size+" selected · "+(current?.key_count||0)+" active keys use this group. Saving updates them immediately.";
+    }
+    function render(){
+      const term=search.value.toLowerCase().trim();
+      const entries=data.items.filter(m=>[m.id,...m.capabilities].join(" ").toLowerCase().includes(term));
+      list.replaceChildren(...entries.map(m=>{
+        const name=m.id.toLowerCase();
+        return accessCheck(m.id+(m.global?" · shared":""),name,ids.has(name),on=>{on?ids.add(name):ids.delete(name);count()});
+      }));
+      if(!entries.length)list.textContent="No matching models.";
+      for(const [selector,on] of [["[data-add-visible]",true],["[data-clear-visible]",false]]){
+        groupForm.querySelector(selector).onclick=()=>{
+          for(const row of entries)on?ids.add(row.id.toLowerCase()):ids.delete(row.id.toLowerCase());
+          render();
+        };
+      }
+      count();
+    }
+    groupState={data,ids,current};
+    search.oninput=render;render();
+  }
+  picker.onchange=select;
+  groupForm.querySelector("[data-add-group]").onclick=()=>{picker.value="";select();groupForm.elements.title.focus()};
+  select();
+}
+async function editGroups(){
+  const epoch=++groupEpoch;
+  try{
+    const data=await api(scopedPath("/api/v15/model-groups"));
+    if(epoch!==groupEpoch)return;
+    drawGroups(data,data.groups[0]?.id);
+    if(!groupDialog.open)groupDialog.showModal();
+  }catch(error){toast(error.message,true)}
+}
+async function saveGroup(removing){
+  const {current,ids,data}=groupState;
+  if(removing && (!current || !confirm("Delete "+current.name+"? "+current.key_count+" keys will lose the grants from this group.")))return;
+  const status=groupForm.querySelector("[role=status]");
+  const epoch=++groupEpoch;
+  const path="/api/v15/model-groups"+(current?"/"+current.id:"");
+  const payload={name:groupForm.elements.title.value,models:[...ids]};
+  const shown=new Set(data.items.map(m=>m.id.toLowerCase()));
+  const missing=payload.models.filter(id=>!shown.has(id));
+  if(!removing && missing.length){
+    if(!confirm("Remove unavailable models from this group? "+missing.join(", ")))return;
+    payload.models=payload.models.filter(id=>shown.has(id));
+  }
+  for(const el of groupForm.elements)el.disabled=true;
+  status.textContent="Saving…";
+  try{
+    const result=await api(scopedPath(path),{method:removing?"DELETE":current?"PUT":"POST",body:removing?undefined:payload,
+      taskLabel:removing?"Delete model group":"Save model group"});
+    if(epoch!==groupEpoch)return;
+    drawGroups(result,removing?null:result.group_id);
+    status.textContent=removing?"Group deleted.":"Group saved.";
+    prepareKeyCreator(true);
+    await refreshKeySummary();
+    if(modelAccessDialog.open)groupDialog.dataset.changed="true";
+  }catch(exc){status.textContent=exc.message}
+  finally{for(const el of groupForm.elements)el.disabled=false;}
+}
+groupForm.onsubmit=event=>{event.preventDefault();saveGroup(false)};
+groupForm.querySelector("[data-delete-group]").onclick=()=>saveGroup(true);
+groupDialog.querySelector("[data-close-group]").onclick=()=>groupDialog.close();
+groupDialog.addEventListener("close",()=>{
+  if(groupDialog.dataset.changed && modelAccessDialog.open)showModelAccess($("form",modelAccessDialog).elements.key.value);
+  delete groupDialog.dataset.changed;
+});
+for(const el of document.querySelectorAll("#editModelGroups,[data-manage-groups]"))el.onclick=editGroups;
+
 $("[data-access-close]",modelAccessDialog).onclick = () => modelAccessDialog.close();
 async function showModelAccess(id, filter = "") {
   const form = $("form",modelAccessDialog), picker = form.elements.key, list = $("[data-access-models]",modelAccessDialog);
@@ -2121,33 +2643,47 @@ async function showModelAccess(id, filter = "") {
     if (!key) { status.textContent = "Create an active API key first."; return; }
     const path = scopedPath(`/api/v15/router-keys/${key.id}/models`);
     try {
-      const {access,items} = await api(path);
-      const checked = new Set(access.models || []);
-      form.elements.mode.value = access.models === null ? "all" : "selected";
+      const serial=++accessVersion;
+      const {access,items,groups} = await api(path);
+      if(serial!==accessVersion || picker.value!==String(key.id))return;
+      const checked = new Set(access.direct||[]);
+      const groupList=form.querySelector("[data-key-groups]");
       form.elements.global.checked = access.include_global;
-      const render = () => {
-        list.replaceChildren();
-        for (const item of items) {
-          const name = item.id.toLowerCase();
-          if (!name.includes(form.elements.search.value.toLowerCase())) continue;
-          const label = document.createElement("label"), box = document.createElement("input");
-          box.type = "checkbox";
-          box.checked = form.elements.mode.value === "all" || checked.has(name);
-          box.disabled = form.elements.mode.value === "all";
-          box.onchange = () => box.checked ? checked.add(name) : checked.delete(name);
-          label.className = "checkline";
-          label.append(box,document.createTextNode(item.id + (item.global ? " · shared" : "")));
-          list.append(label);
-        }
+      const inherited=()=>{
+        const ids=checkedGroupIds(groupList);
+        return new Set(groups.filter(g=>ids.includes(g.id)).flatMap(g=>g.models));
       };
-      form.elements.search.oninput = form.elements.mode.onchange = render;
+      const render=()=>{
+        const grants=inherited();
+        let total=0;
+        const rows=[];
+        for(const item of items){
+          const name=item.id.toLowerCase(), blocked=item.global&&!form.elements.global.checked;
+          if(!blocked&&(checked.has(name)||grants.has(name)))total++;
+          if(!name.includes(form.elements.search.value.trim().toLowerCase()))continue;
+          const row=accessCheck(item.id+(item.global?" · shared":"")+(grants.has(name)?" · from group":""),name,
+              !blocked&&(checked.has(name)||grants.has(name)),on=>{on?checked.add(name):checked.delete(name);render()});
+          row.querySelector("input").disabled=blocked||(grants.has(name)&&!checked.has(name));
+          rows.push(row);
+        }
+        list.replaceChildren(...rows);
+        if(!rows.length)list.textContent="No matching models.";
+        form.querySelector("[data-access-count]").textContent=total+" models available on this key."+(!total?" Model calls will be denied.":"");
+      };
+      renderGroupChecks(groupList,groups,access.group_ids,()=>{
+        const grants=inherited();
+        if(items.some(m=>m.global&&grants.has(m.id.toLowerCase())))form.elements.global.checked=true;
+        render();
+      });
+      form.elements.search.oninput=form.elements.global.onchange=render;
       render();
       submit.disabled = state.user.role === "viewer";
       status.textContent = "";
       form.onsubmit = async event => {
         event.preventDefault();
         try {
-          await api(path,{method:"PUT",body:{models:form.elements.mode.value==="all" ? null : Array.from(checked),include_global:form.elements.global.checked}});
+          await api(path,{method:"PUT",body:{models:[...checked].filter(id=>items.some(m=>m.id.toLowerCase()===id)),group_ids:checkedGroupIds(groupList),include_global:form.elements.global.checked}});
+          await refreshKeySummary();
           status.textContent = "Model access saved.";
         } catch(exc) { status.textContent = exc.message; }
       };
@@ -2169,10 +2705,35 @@ async function showModelAccess(id, filter = "") {
   picker.onchange = load;
   await load();
 }
+function renderKeyTimeline(points) {
+  const timeline = $("#keyTimeline");
+  const type = $("#keyTimelineMetric").value;
+  const label = $("#keyTimelineMetric").selectedOptions[0].textContent;
+  const width = 700, height = 108, maximum = Math.max(1,...points.map(point=>Number(point[type] || 0)));
+  const step = width / Math.max(1,points.length);
+  const bars = points.map((point,index) => {
+    const value = Number(point[type] || 0);
+    if (!value) return "";
+    const h = Math.max(1, value/maximum*height);
+    return '<rect x="'+(index*step)+'" y="'+(height-h)+'" width="'+Math.max(.6,step-.5)+'" height="'+h+'"><title>'
+      +esc(formatDate(point.start)+' · '+label+' '+value+(point.errors ? ' · '+point.errors+' errors' : ''))+'</title></rect>';
+  }).join("");
+  timeline.innerHTML = '<svg role="img" aria-label="'+esc(label+' by 10-minute interval')+'" viewBox="0 0 '+width+' '+height+'" preserveAspectRatio="none">'+bars+'</svg>'
+    +'<small>'+esc(points.length ? formatDate(points[0].start)+" – "+formatDate(points.at(-1).start) : "No recorded usage")+'</small>';
+  $("[data-key-timeline-table]").innerHTML = points.filter(point=>point.requests).map(point =>
+    '<li>'+esc(formatDate(point.start))+' · '+point.requests+' requests · '+point.media+' media · '+esc(point.tokens ?? "Unreported")+' tokens</li>'
+  ).join("") || '<li>No calls in this period.</li>';
+}
+
 const keyUsageDialog = $("#keyUsageDialog");
 $("[data-close-usage]",keyUsageDialog).onclick = () => keyUsageDialog.close();
 async function showKeyUsage(id) {
+  keyUsageDialog.dataset.keyId = id;
+  const period = $("#keyUsageWindow").value;
   const path = scopedPath(`/api/v15/router-keys/${id}/usage`);
+  const summary = $("#keyUsageSummary");
+  summary.replaceChildren();
+  renderKeyTimeline([]);
   const form = $("form",keyUsageDialog), status = $("[role=status]",keyUsageDialog);
   const list = $("[data-usage-list]",keyUsageDialog);
   form.hidden = true;
@@ -2180,7 +2741,16 @@ async function showKeyUsage(id) {
   status.textContent = "Loading key usage…";
   if (!keyUsageDialog.open) keyUsageDialog.showModal();
   try {
-    const data = await api(path);
+    const data = await api(path + (path.includes("?") ? "&" : "?") + "hours=" + period);
+    if (keyUsageDialog.dataset.keyId !== String(id) || $("#keyUsageWindow").value !== period) return;
+    const points = data.timeline || [];
+    renderKeyTimeline(points);
+    $("#keyTimelineMetric").onchange = () => renderKeyTimeline(points);
+    const totals = data.summary || {};
+    summary.innerHTML = [metric("Requests",totals.requests ?? 0,`${totals.errors ?? 0} errors`),
+      metric("Tokens",totals.tokens ?? "Unreported",`${totals.token_reports ?? 0} provider reports`),
+      metric("Media outputs",totals.media ?? 0,"Confirmed outputs"),
+      metric("Provider cost",totals.cost ?? "Unreported",`${totals.cost_reports ?? 0} provider reports`)].join("");
     form.reset();
     if (data.policy) {
       for (const name of ["media","tokens","window","lock"]) form.elements[name].value = data.policy[name];
@@ -2203,14 +2773,18 @@ async function showKeyUsage(id) {
     status.textContent = exc.message;
   }
 }
+$("#keyUsageWindow").onchange = () => showKeyUsage(keyUsageDialog.dataset.keyId);
 $("#keyList").addEventListener("click", async (event) => {
   const usage = event.target.closest("[data-key-usage]");
   if (usage) return showKeyUsage(usage.dataset.keyUsage);
-  const button = event.target.closest("[data-revoke-router-key]"); if (!button || !confirm("Revoke this key now? Clients using it will stop working.")) return;
+  const removal = event.target.closest("[data-remove-router-key]");
+  const button = removal || event.target.closest("[data-revoke-router-key]");
+  if (!button || !confirm(removal ? "Remove this inactive key from the list?" : "Revoke this key now? Clients using it will stop working.")) return;
   button.disabled = true;
   try {
-    await api(scopedPath(`/api/v15/router-keys/${button.dataset.revokeRouterKey}`), {method:"DELETE"});
-    const keys = await api(scopedPath("/api/v15/router-keys")); state.keys = keys.items || []; renderPrivate(); toast("Key revoked.");
+    const id = removal ? button.dataset.removeRouterKey : button.dataset.revokeRouterKey;
+    await api(scopedPath(`/api/v15/router-keys/${id}` + (removal ? "?remove=true" : "")), {method:"DELETE"});
+    const keys = await api(scopedPath("/api/v15/router-keys")); state.keys = keys.items || []; renderPrivate(); toast(removal ? "Inactive key removed." : "Key revoked.");
   } catch (exc) { toast(exc.message, true); button.disabled = false; }
 });
 $("#keyAccessForm").addEventListener("submit", async (event) => {
@@ -2247,7 +2821,15 @@ $("#keyAccessForm").addEventListener("submit", async (event) => {
 });
 $("#copyKey").addEventListener("click", () => copyText($("#keyReveal code").textContent));
 $("#hideKey").addEventListener("click", clearKeyOutput);
-$("#askInternalAI").addEventListener("click", () => { const dialog=$("#internalAssistantDialog"); if(!dialog.open) dialog.showModal(); $("#assistantForm [name=message]").focus(); });
+$("#askInternalAI").addEventListener("click", () => {
+  const dialog = $("#internalAssistantDialog");
+  const panel = $(".pagepanel.active [data-work-panel].active")?.dataset.workPanel;
+  state.assistantPage = {page:state.activePage, panel:panel || "", owner_id:selectedOwnerId()};
+  if (keyUsageDialog.open) state.assistantPage.key_id = keyUsageDialog.dataset.keyId;
+  $("#assistantPage").textContent = [state.assistantPage.page,state.assistantPage.panel].filter(Boolean).join(" / ");
+  if (!dialog.open) dialog.showModal();
+  $("#assistantForm [name=message]").focus();
+});
 $("#closeAssistant").addEventListener("click", () => $("#internalAssistantDialog").close());
 $("#assistantForm").addEventListener("submit", async (event) => {
   event.preventDefault(); const form=event.currentTarget, error=$(".formerror",form), input=form.elements.message;
@@ -2256,7 +2838,30 @@ $("#assistantForm").addEventListener("submit", async (event) => {
   const render=()=>{ $("#assistantMessages").innerHTML=state.assistantMessages.map(item=>`<article class="assistant-message ${item.role}"><b>${item.role==="user"?"You":"Router AI"}</b><div>${esc(item.content)}</div></article>`).join(""); $("#assistantMessages").scrollTop=$("#assistantMessages").scrollHeight; };
   render(); input.value="";
   try {
-    const result=await api("/api/agent-control/assistant",{method:"POST",body:{messages:state.assistantMessages.slice(-20),conversation_id:state.assistantConversationId,repair_enabled:!!document.querySelector("#assistantRepairMode")?.checked,include_system:form.elements.include_system.checked}});
+    const owner=state.user?.id;
+    const task=window.TankTasks?.begin("Ask the router",{page:"workspace",tab:"repair-sessions"});
+    let result;
+    try {
+      const repair=!!document.querySelector("#assistantRepairMode")?.checked;
+      const job=await api("/api/v15/admin/maintenance/sessions",{method:"POST",taskLabel:false,body:{message:text,conversation_id:state.assistantConversationId,repair_enabled:repair,include_system:form.elements.include_system.checked,ui_context:state.assistantPage||{}}});
+      state.assistantConversationId=job.conversation_id;
+      task?.attachSession(job.conversation_id);
+      for(let i=0;i<240;i++){
+        await new Promise(resolve=>setTimeout(resolve,2000));
+        if(state.user?.id!==owner)return;
+        let current;
+        try{current=await api("/api/v15/admin/maintenance/conversations?id="+encodeURIComponent(job.conversation_id));}
+        catch{task?.progress("Waiting to reconnect");continue;}
+        if(current.run?.id!==job.id){task?.complete("Open saved conversation");return;}
+        task?.progress(current.run.phase);
+        if(current.run.status==="running"){error.textContent=current.run.phase;continue;}
+        if(current.run.status!=="complete")throw Error(current.run.phase||"Assistant failed");
+        task?.complete("Answer saved");error.textContent="";
+        if(state.assistantConversationId!==job.conversation_id)return;
+        result={answer:current.messages.filter(m=>m.role==="assistant").at(-1)?.content,conversation_id:job.conversation_id};break;
+      }
+      if(!result)throw Error("Check the saved conversation in Workspace → Repair sessions.");
+    }catch(e){task?.fail(e.message);throw e;}
     state.assistantConversationId=result.conversation_id||state.assistantConversationId;
     state.assistantMessages.push({role:"assistant",content:result.answer||"The helper returned an empty response."}); render();
   } catch(exc) { state.assistantMessages.push({role:"assistant",content:`Request failed: ${exc.message}`}); render(); error.textContent=exc.message; }
@@ -2264,13 +2869,17 @@ $("#assistantForm").addEventListener("submit", async (event) => {
 });
 $("#adminScope").addEventListener("change", async (event) => {
   state.scopeUserId = Number(event.target.value);
+  ++groupEpoch; ++accessVersion;
+  groupDialog.close(); modelAccessDialog.close();
+  state.keys = [];
+  renderKeys();
   resetForm($("#accountForm"));
   resetForm($("#profileForm"));
   clearKeyOutput();
   await loadPrivateData(false);
+  await loadModelCatalog();
   toast(`Managing ${selectedOwner()?.username || "selected account"}`);
 });
-$("#refreshServices").addEventListener("click", async () => { const data = await api("/api/v15/admin/services?health=true"); state.services = data.items || []; renderServices(); });
 $("#reloadModules").addEventListener("click", async () => { const data = await api("/api/v15/admin/modules/reload", {method: "POST", body: {}}); toast(`Reloaded ${data.changed.length} module(s)`); });
 $("#restartRuntime").addEventListener("click", async () => { if (!confirm("Restart the proxy runtime now? Active requests may be interrupted.")) return; await api("/api/v15/admin/runtime/restart", {method: "POST", body: {}}); toast("Runtime restart requested"); });
 $("#deleteModule").addEventListener("click", async () => { const form = $("#moduleForm"); if (!form.elements.path.value || !confirm("Delete this managed module file?")) return; await api(`/api/v15/admin/modules/file?area=${encodeURIComponent(form.elements.area.value)}&path=${encodeURIComponent(form.elements.path.value)}`, {method: "DELETE"}); resetForm(form); await loadAdminData(); toast("Module deleted"); });
@@ -2304,10 +2913,11 @@ initializeTheme();
 setSidebarOpen(!matchMedia("(max-width: 900px)").matches);
 renderGuide();
 switchPage("status", false);
-Promise.all([loadStatus(), loadQueryReference(), loadModelCatalog(), restoreSession()]).catch((error) => toast(error.message, true));
+Promise.all([loadStatus(), loadQueryReference(), restoreSession()]).catch((error) => toast(error.message, true));
 setInterval(() => { if (!document.hidden) loadStatus(false); }, 20000);
 
-const cloudCaps = {"chat":"Chat / vision","responses":"Responses","completions":"Completions","embeddings":"Embeddings","images.generate":"Image generation","images.edit":"Image edits","video.generate":"Video generation","video.edit":"Video edits","audio.speech":"Speech","audio.transcribe":"Transcription","audio.translate":"Audio translation"};
+const cloudCaps = {"chat":"Chat Completions","responses":"Responses","completions":"Completions","embeddings":"Embeddings","images.generate":"Image generation","images.edit":"Image edits","video.generate":"Video generation","video.edit":"Video edits","audio.speech":"Speech","audio.transcribe":"Transcription","audio.translate":"Audio translation","decisions":"Decisions"};
+const updateTestFields=TankStudio.init(cloudCaps);
 function renderCloudChoices(){
   const quick=$("#quickCloud"), pair=$("#pairedMedia");
   const cloud = state.providers.find(provider => provider.enabled !== false && provider.slug === "cloud");
@@ -2360,41 +2970,296 @@ $("#pairedMedia").onsubmit=async event=>{
   }catch(e){status.textContent=e.message;await loadPrivateData(false);}finally{btn.disabled=false;}
 };
 document.addEventListener("click",event=>{const b=event.target.closest("[data-discover-account]");if(b)openCloudCatalog(b.dataset.discoverAccount);});
-async function openCloudCatalog(account, cachedModels = null){
-  const dlg=document.createElement("dialog");dlg.className="formdialog";dlg.innerHTML='<h2>Upstream models</h2><input type="search" aria-label="Search models" placeholder="Search models"><select aria-label="Filter capability"></select><p role="status">Loading models…</p><div class="cloud-model-list"></div><button data-prev>Previous</button><button data-next>Next</button><button data-save disabled>Add selected</button><button data-close>Close</button>';
-  document.body.append(dlg);dlg.showModal();dlg.onclose=()=>dlg.remove();
-  const el=q=>dlg.querySelector(q),group=el("select"),list=el(".cloud-model-list"),status=el("[role=status]"),owner=selectedOwnerId(), chosen=new Map();
-  el("[data-close]").onclick=()=>dlg.close();
-  group.add(new Option("All capabilities","all"));group.add(new Option("Unclassified",""));
-  for(const [cap,label] of Object.entries(cloudCaps))group.add(new Option(label,cap));
-  let page=0,models=[];
-  function draw(){
-    const term=el("input").value.toLowerCase(),filtered=models.filter(m=>m.id.toLowerCase().includes(term)&&(group.value==="all"||group.value===(m.capability||"")));
-    page=Math.min(page,Math.max(0,Math.ceil(filtered.length/25)-1));list.replaceChildren();
-    for(const m of filtered.slice(page*25,page*25+25)){
-      const row=document.createElement("div");row.className="cloud-model-row";const check=document.createElement("input");check.type="checkbox";check.checked=chosen.has(m);
-      const label=document.createElement("label");label.append(check,document.createTextNode(m.id));
-      const name=document.createElement("input");name.value=m.alias||m.id;name.setAttribute("aria-label","Client model name");
-      const cap=document.createElement("select");cap.add(new Option("Choose capability",""));for(const [id,title] of Object.entries(cloudCaps))cap.add(new Option(title,id));
-      cap.value=m.selectedCap||m.capability||"";cap.setAttribute("aria-label","Upstream format or capability");
-      check.onchange=()=>{if(check.checked)chosen.set(m,true);else chosen.delete(m);el("[data-save]").disabled=!chosen.size;};
-      name.oninput=()=>m.alias=name.value;cap.onchange=()=>m.selectedCap=cap.value;
-      row.append(label,name,cap);list.append(row);
-    }
-    el("[data-prev]").disabled=page===0;el("[data-next]").disabled=(page+1)*25>=filtered.length;
-    status.textContent=filtered.length+" models · Page "+(page+1)+" of "+Math.max(1,Math.ceil(filtered.length/25));
+function catalogRouteChoices(model, modelsById, account) {
+  const found=new Map();
+  const caps=model.capabilities?.length?model.capabilities:[model.capability];
+  for(const cap of caps){
+    if(cloudCaps[cap])found.set(cap,{model:model.id,fields:model.image_fields || [],vision:model.vision});
   }
-  el("input").oninput=group.onchange=()=>{page=0;draw();};el("[data-prev]").onclick=()=>{page--;draw();};el("[data-next]").onclick=()=>{page++;draw();};
-  try{models=cachedModels || (await api(scopedPath("/api/v15/provider-accounts/"+account+"/models"))).items;draw();}catch(e){status.textContent=e.message;return;}
-  el("[data-save]").onclick=async()=>{
-    const btn=el("[data-save]");btn.disabled=true;
-    try{
-      for(const m of chosen.keys())if(!(m.selectedCap||m.capability)||!(m.alias||m.id).trim())throw Error("Choose a capability and name for each selected model.");
-      for(const m of chosen.keys()){
-        await api("/api/v15/model-profiles",{method:"POST",body:{user_id:owner,provider_account_id:Number(account),public_id:m.alias||m.id,provider_model:m.id,capability:m.selectedCap||m.capability,cloud_exposed:true,enabled:true}});chosen.delete(m);
+  if(account?.provider_slug==="wavespeed"){
+    const siblingId=model.id.endsWith("/edit")?model.id.slice(0,-5):model.id+"/edit";
+    const sibling=modelsById.get(siblingId);
+    const cap=model.id.endsWith("/edit")?"images.generate":"images.edit";
+    const declared=sibling?.capabilities || (sibling?.capability?[sibling.capability]:[]);
+    if(sibling && declared.includes(cap))found.set(cap,{model:sibling.id,fields:sibling.image_fields || []});
+  }
+  return found;
+}
+
+async function openCloudCatalog(accountId, cachedModels = null, focusModelId = "") {
+  const dialog = document.createElement("dialog");
+  dialog.className = "formdialog catalog-dialog";
+  dialog.setAttribute("aria-labelledby","catalogDialogTitle");
+  dialog.innerHTML = '<header class="catalog-header"><div class="dialog-head"><h2 id="catalogDialogTitle">Upstream models</h2><button type="button" class="secondary" data-close>Close</button></div>'
+    + '<label>Provider connection<select data-catalog-account aria-label="Provider connection"></select></label>'
+    + '<div class="catalog-toolbar"><input type="search" aria-label="Search models" placeholder="Find a model"><select data-capability-filter aria-label="Filter capability"></select></div>' 
+    + '<p class="catalog-count" role="status"></p></header><div class="catalog-results"></div>'
+    + '<footer class="catalog-footer"><button type="button" class="secondary" data-prev>Previous</button><button type="button" class="secondary" data-next>Next</button>'
+    + '<span data-selection-status role="status"></span><button type="button" data-combine disabled>Combine selected</button><button type="button" data-save disabled>Save selected routes</button></footer>';
+  document.body.append(dialog);
+  dialog.showModal();
+  dialog.addEventListener("close",() => dialog.remove(),{once:true});
+  const el = selector => dialog.querySelector(selector);
+  const search=el("input"),group=el("[data-capability-filter]"),list=el(".catalog-results");
+  const accounts=state.accounts.filter(row=>row.enabled);
+  const connection=el("[data-catalog-account]");
+  fillConnectionPicker(connection,accounts);connection.value=String(accountId);
+  connection.onchange=()=>{
+    const chosen=connection.value;
+    if(!chosen || chosen===String(accountId))return;
+    dialog.close();openCloudCatalog(chosen);
+  };
+  const owner = selectedOwnerId(), account = state.accounts.find(row => String(row.id) === String(accountId));
+  const save = el("[data-save]"), selectionStatus = el("[data-selection-status]");
+  const drafts = new Map();
+  const fieldsCache = new Map();
+  let models = [], modelsById = new Map(), page = 0, busy = false;
+  const pageSize = 12;
+  el("[data-close]").onclick = () => dialog.close();
+  group.add(new Option("All capabilities",""));
+  for (const [cap,label] of Object.entries(cloudCaps)) group.add(new Option(label,cap));
+
+  const selectedRoutes = () => [...drafts.values()].flatMap(draft => [...draft.selected].map(cap => ({
+    public_id: draft.alias.trim(),
+    provider_model: draft.choices.get(cap).model,
+    capability: cap,
+    image_key: draft.imageKey[cap] || "",
+    vision: draft.choices.get(cap).vision,
+  })));
+  function updateCount() {
+    const count = selectedRoutes().length;
+    el("[data-combine]").disabled=busy||!count;
+    save.disabled = busy || !count;
+    selectionStatus.textContent = count ? count + " capabilities selected" : "";
+  }
+  function draftFor(model) {
+    if (drafts.has(model.id)) return drafts.get(model.id);
+    const choices = catalogRouteChoices(model,modelsById,account);
+    const existing = state.profiles.filter(profile => String(profile.provider_account_id) === String(accountId)
+      && profile.provider_model === model.id);
+    const draft = {choices, alias: existing[0]?.public_id || model.id.replace(/\/edit$/i, ""), selected:new Set(), imageKey:{}};
+    const detected = model.capabilities?.length ? model.capabilities : [model.capability];
+    if (focusModelId === model.id) detected.filter(cap => choices.has(cap)).forEach(cap => draft.selected.add(cap));
+    for (const profile of existing) {
+      if (profile.image_key) draft.imageKey[profile.capability] = profile.image_key;
+    }
+    drafts.set(model.id,draft);
+    return draft;
+  }
+
+  function editField(card,draft,cap,choice) {
+    const wrapper = document.createElement("div");
+    wrapper.className = "catalog-image-field";
+    const label = document.createElement("label");
+    label.textContent = "Provider image field";
+    const input = document.createElement("input");
+    input.type = "text";
+    input.value = draft.imageKey[cap] || "";
+    input.placeholder = "Detect from schema";
+    input.maxLength = 128;
+    const options = document.createElement("datalist");
+    options.id = "catalog-fields-" + Math.random().toString(36).slice(2);
+    input.setAttribute("list",options.id);
+    const status = document.createElement("small");
+    status.setAttribute("role","status");
+    const load = document.createElement("button");
+    load.type = "button";
+    load.className = "secondary";
+    load.textContent = "Load schema";
+    label.append(input);
+    wrapper.append(label,options,load,status);
+    wrapper.hidden = !draft.selected.has(cap);
+    const present = fields => options.replaceChildren(...fields.map(field=>new Option(field,field)));
+    input.oninput = () => draft.imageKey[cap] = input.value;
+    present(choice.fields);
+    async function detect(refresh = false) {
+      load.disabled = true;
+      status.textContent = "Checking provider schema…";
+      try {
+        if (refresh || !fieldsCache.has(choice.model)) {
+          const query = new URLSearchParams({model:choice.model,capability:cap,refresh:String(refresh)});
+          const request = api(scopedPath("/api/v15/provider-accounts/"+accountId+"/model-fields?"+query))
+            .catch(error => { fieldsCache.delete(choice.model); throw error; });
+          fieldsCache.set(choice.model,request);
+        }
+        const result = await fieldsCache.get(choice.model);
+        const fields = result.image_fields || [];
+        present(fields);
+        if (fields.length === 1 && !draft.imageKey[cap]) input.value = draft.imageKey[cap] = fields[0];
+        status.textContent = fields.length ? "Available: " + fields.join(", ")
+          : "No image field was published. Enter the provider’s field if you know it.";
+      } catch(error) {
+        status.textContent = error.message;
+      } finally {
+        load.disabled = false;
       }
-      await loadPrivateData(false);dlg.close();toast("Selected models saved");
-    }catch(e){draw();status.textContent=e.message;}finally{btn.disabled=!chosen.size;}
+    }
+    load.onclick = () => detect(true);
+    wrapper.addEventListener("tank-edit-selected",() => {
+      wrapper.hidden = !draft.selected.has(cap);
+      if (!wrapper.hidden) {
+        if (choice.fields.length === 1 && !draft.imageKey[cap]) input.value = draft.imageKey[cap] = choice.fields[0];
+        if (!draft.imageKey[cap]) detect();
+      }
+    });
+    if (!wrapper.hidden) wrapper.dispatchEvent(new Event("tank-edit-selected"));
+    card.append(wrapper);
+    return wrapper;
+  }
+
+  function draw() {
+    const term = search.value.trim().toLowerCase();
+    const filter = group.value;
+    const filtered = models.filter(model => model.id.toLowerCase().includes(term)
+      && (!filter || catalogRouteChoices(model,modelsById,account).has(filter)));
+    const pages = Math.max(1, Math.ceil(filtered.length/pageSize));
+    page = Math.max(0,Math.min(page,pages-1));
+    list.replaceChildren();
+    for (const model of filtered.slice(page*pageSize,(page+1)*pageSize)) {
+      const draft = draftFor(model);
+      const card = document.createElement("article");
+      card.className = "catalog-route-card";
+      const header = document.createElement("div");
+      header.className = "catalog-route-title";
+      const name = document.createElement("strong");
+      name.textContent = model.id;
+      const alias = document.createElement("label");
+      alias.textContent = "Client model name";
+      const aliasInput = document.createElement("input");
+      aliasInput.type = "text";
+      aliasInput.value = draft.alias;
+      aliasInput.maxLength = 240;
+      aliasInput.oninput = () => draft.alias = aliasInput.value;
+      alias.append(aliasInput);
+      header.append(name,alias);
+      const choices = document.createElement("fieldset");
+      choices.className = "catalog-capabilities";
+      const evidence=document.createElement("p");
+      evidence.className="formhint catalog-route-state";
+      const details=[model.source || "Provider catalog",model.vision===true?"Vision supported":
+        model.vision===false?"Text only":"Vision unverified"];
+      evidence.textContent=details.join(" · ");
+      card.append(header,evidence);
+      const legend = document.createElement("legend");
+      legend.textContent = "Available capabilities";
+      choices.append(legend);
+      if(draft.choices.size){
+        card.append(choices);
+        const compose=document.createElement("button");
+        compose.type="button";compose.className="secondary";compose.textContent="Use in combined model";
+        compose.onclick=()=>{
+          const source=Object.fromEntries([...draft.choices].map(([cap,choice])=>[cap,{
+            account:accountId,model:choice.model,image_key:draft.imageKey[cap] || (choice.fields.length===1?choice.fields[0]:""),
+          }]));
+          if(model.vision===true && (draft.choices.has("chat") || draft.choices.has("responses")))
+            source.vision={account:accountId,model:model.id,native_capability:draft.choices.has("chat")?"chat":"responses"};
+          dialog.close();
+          window.TankCombined.open({alias:draft.alias,source});
+        };
+        card.append(compose);
+      }
+      for(const [cap,choice] of draft.choices){
+        const title=cloudCaps[cap];
+        const label = document.createElement("label");
+        label.className = "catalog-capability";
+        const check = document.createElement("input");
+        check.type = "checkbox";
+        check.disabled = !choice || state.user?.role === "viewer";
+        check.checked = draft.selected.has(cap);
+        label.append(check,document.createTextNode(title));
+        if (!choice) label.classList.add("unsupported");
+        if (choice && choice.model !== model.id) label.title = "Routes to " + choice.model;
+        choices.append(label);
+        const field = choice && /\.edit$/.test(cap) ? editField(card,draft,cap,choice) : null;
+        check.onchange = () => {
+          if (check.checked) draft.selected.add(cap); else draft.selected.delete(cap);
+          field?.dispatchEvent(new Event("tank-edit-selected"));
+          updateCount();
+        };
+      }
+      if (![...draft.choices.keys()].length) {
+        const help = document.createElement("p");
+        help.textContent = "The upstream did not publish supported capabilities.";
+        const manual=document.createElement("button");
+        manual.type="button";manual.className="secondary";manual.textContent="Configure this model";
+        manual.onclick=()=>{
+          dialog.close();switchPage("cloud");$("#page-cloud [data-panel=profiles]").click();
+          const form=$("#profileForm");
+          resetForm(form);
+          form.elements.provider_account_id.value=accountId;
+          form.elements.provider_model.value=model.id;
+          form.elements.public_id.value=model.id;
+          $("#cloudProfileDialog").showModal();
+        };
+        card.append(help,manual);
+      }
+      list.append(card);
+    }
+    if(!filtered.length){
+      list.textContent="No catalog entries match this search.";
+      if(search.value.trim()){
+        const typed=search.value.trim();
+        const exact=document.createElement("button");
+        exact.type="button";exact.className="secondary";exact.textContent="Look up exact model ID";
+        exact.onclick=async()=>{
+          try{
+            const row=await api(scopedPath("/api/v15/provider-accounts/"+accountId+"/lookup-model?model="+encodeURIComponent(typed)));
+            modelsById.set(row.id,row);
+            models=[row,...models.filter(model=>model.id!==row.id)];
+            drafts.delete(row.id);if(group.value && !(row.capabilities||[]).includes(group.value))group.value="";
+            draw();
+          }catch(error){selectionStatus.textContent=error.message;}
+        };
+        const compose=document.createElement("button");
+        compose.type="button";compose.className="secondary";compose.textContent="Choose endpoint sources";
+        compose.onclick=()=>{
+          dialog.close();
+          window.TankCombined.open({alias:typed,source:filter?{[filter]:{account:accountId,model:typed}}:{}});
+        };
+        list.append(exact,compose);
+      }
+    }
+    el("[data-prev]").disabled = page === 0;
+    el("[data-next]").disabled = page+1 >= pages;
+    el(".catalog-count").textContent = filtered.length + " models · Page " + (page+1) + " of " + pages;
+    updateCount();
+  }
+  search.oninput = group.onchange = () => { page=0; draw(); };
+  el("[data-prev]").onclick = () => { page--; draw(); list.scrollTop=0; };
+  el("[data-next]").onclick = () => { page++; draw(); list.scrollTop=0; };
+  el("[data-combine]").onclick=()=>{
+    const source={};
+    for(const r of selectedRoutes())(source[r.capability]??=[]).push({account:accountId,model:r.provider_model,image_key:r.image_key});
+    dialog.close();window.TankCombined.open({source});
+  };
+  search.value = focusModelId;
+  el(".catalog-count").textContent = "Loading models…";
+  try {
+    models = cachedModels || await connectionModels(accountId);
+    modelsById = new Map(models.map(model => [model.id,model]));
+    draw();
+  } catch(error) {
+    el(".catalog-count").textContent = error.message;
+    return;
+  }
+  save.onclick = async () => {
+    const routes = selectedRoutes();
+    busy = true;
+    updateCount();
+    selectionStatus.textContent = "Verifying the connection and saving models…";
+    try {
+      const result = await api("/api/v15/provider-accounts/"+accountId+"/import-models",
+        {method:"POST",body:{user_id:owner,routes,verify:true},taskLabel:"Save and verify discovered models"});
+      await loadPrivateData(false);
+      await loadModelCatalog().catch(()=>{});
+      dialog.close();
+      toast(result.verification?.message || "Saved selected models");
+    } catch(error) {
+      selectionStatus.textContent = error.message;
+    } finally {
+      busy = false;
+      save.disabled = !selectedRoutes().length;
+    }
   };
 }
 
@@ -2453,14 +3318,16 @@ function fillConnectionPicker(picker, accounts) {
 let catalogDrawSequence = 0;
 function scheduleCloudDiscovery(refresh = false) {
   const picker = $("#cloudModelConnection"), list = $("#cloudDiscoveredModels"), status = $("#cloudDiscoveryStatus");
-  const accounts = state.accounts.filter(account => account.enabled && account.driver === "openai_compatible");
+  const accounts = state.accounts.filter(account => account.enabled);
   fillConnectionPicker(picker,accounts);
   const tank = $("#tankDiscoveredModels");
+  const search = $("#cloudModelSearch");
   tank.replaceChildren(...state.catalog.slice(0,40).map(model => {
     const row = document.createElement("li"); row.textContent = model.id; return row;
   }));
   const current = ++catalogDrawSequence;
   list.replaceChildren();
+  search.oninput = null;
   $("#cloudModelBrowse").disabled = true;
   $("#cloudModelRefresh").disabled = !picker.value;
   if (!picker.value) { status.textContent = "Save a connection to discover its models."; return; }
@@ -2468,10 +3335,23 @@ function scheduleCloudDiscovery(refresh = false) {
   status.textContent = "Discovering models…";
   connectionModels(id,false,refresh).then(models => {
     if (current !== catalogDrawSequence) return;
-    list.replaceChildren(...models.slice(0,12).map(model => {
-      const row = document.createElement("li"); row.textContent = model.id; return row;
-    }));
-    status.textContent = models.length + " models returned by this connection.";
+    const render = () => {
+      const query = search.value.trim().toLowerCase();
+      const filtered = models.filter(model => model.id.toLowerCase().includes(query));
+      list.replaceChildren(...filtered.map(model => {
+        const row = document.createElement("li"), button = document.createElement("button");
+        button.type = "button";
+        button.className = "secondary catalog-item";
+        button.textContent = model.id;
+        button.title = "Review and add model";
+        button.onclick = () => openCloudCatalog(id,models,model.id);
+        row.append(button);
+        return row;
+      }));
+      status.textContent = filtered.length + " of " + models.length + " models";
+    };
+    search.oninput = render;
+    render();
     $("#cloudModelBrowse").disabled = !models.length || state.user?.role === "viewer";
     $("#cloudModelBrowse").onclick = () => openCloudCatalog(id,models);
   }).catch(error => { if (current === catalogDrawSequence) status.textContent = error.message; });
@@ -2642,7 +3522,10 @@ async function loadNamedTools() {
   templates.hidden = !canEdit;
   $("#toolDraftDetails").hidden = state.user?.role !== "admin";
   form.elements.operation.replaceChildren(...data.operations.map(operation => new Option(operation.label,operation.id)));
+  const chatModels=[...new Set([...(state.modelRouters||[]).filter(m=>m.bindings?.chat||m.bindings?.responses),...(state.profiles||[]).filter(m=>["chat","responses"].includes(m.capability))].map(m=>m.public_id))];
+  form.elements.llm_model.replaceChildren(new Option("No model call",""),...chatModels.map(m=>new Option(m,m)));
   function showInputs() {
+    $("#programOptions").hidden=form.elements.operation.value!=="tool.expression";
     const operation = data.operations.find(item => item.id === form.elements.operation.value);
     const fields = {request_id:"Tank request ID", filename:"Retained filename", key_id:"Tank API key ID"};
     $("#toolInputs").textContent = operation?.fields?.length
@@ -2653,6 +3536,8 @@ async function loadNamedTools() {
     form.elements.name.value = tool.name;
     form.elements.operation.value = tool.operation;
     form.elements.description.value = tool.description;
+    form.elements.expression.value=tool.expression||"text.strip()";
+    form.elements.llm_model.value=tool.llm_model||"";
     showInputs();
     setInlineStatus(status, "");
   }
@@ -2720,3 +3605,12 @@ async function loadNamedTools() {
     }
   };
 }
+
+$("#releaseCheck")?.addEventListener("click",async event=>{
+  const status=$("#releaseStatus");
+  event.target.disabled=true;status.textContent="Checking release signature…";
+  try{
+    const d=await api("/api/v15/admin/updates/check");
+    status.textContent="Installed "+d.current+" · Signed release "+d.offered+" · "+d.changed.length+" changes · "+d.removed.length+" removed · "+d.local_edits.length+" local edits. "+d.changed.join(", ");
+  }catch(e){status.textContent=e.message}finally{event.target.disabled=false}
+});

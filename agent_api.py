@@ -100,13 +100,14 @@ def install_agent_api(app, *, version, operations, authenticate, open_session):
 
 
 V15_OPERATIONS = {
-    "keys.usage": ("GET", "/api/v15/router-keys/{key_id}/usage", "Read inference usage and limits for an owned API key."),
+    "keys.usage": ("GET", "/api/v15/router-keys/{key_id}/usage", "Read inference usage, 10-minute time buckets, and limits for an owned API key."),
     "status": ("GET", "/api/v15/status", "Live status and provider registry."),
     "providers.list": ("GET", "/api/v15/providers", "List registered provider definitions."),
     "providers.save": ("POST", "/api/v15/admin/providers", "Admin: create or update a provider definition; pass its id to update."),
     "accounts.list": ("GET", "/api/v15/provider-accounts", "List owned accounts without secrets."),
     "accounts.save": ("POST", "/api/v15/provider-accounts", "Save an encrypted provider account."),
     "models.list": ("GET", "/api/v15/model-profiles", "List model bindings and parameters."),
+    "models.check": ("GET", "/api/v15/model-checks", "Check saved capabilities, connections, and existing image schemas without sending inference. Optional query.public_id limits the check."),
     "models.learned_routes": ("GET", "/api/v15/learned-routes", "List successful provider routes available to seed a playground model."),
     "models.save": ("POST", "/api/v15/model-profiles", "Save a live model binding; pass its id to update."),
     "logs.list": ("GET", "/api/v15/logs", "Read request details and retained images."),

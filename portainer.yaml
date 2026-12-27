@@ -1,0 +1,59 @@
+services:
+  router:
+    image: 4my-model-router:16.0.0-beta.1
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 45s
+    env_file:
+      - stack.env
+    environment:
+      PORT: "${PORT:-8768}"
+      TANK16_DB_PASSWORD: "${TANK16_DB_PASSWORD:?Set a strong router database password}"
+      TANK_VECTOR_MANAGED: "${TANK_VECTOR_MANAGED:-1}"
+      TANK_BIND_IPV4: "${TANK_BIND_IPV4-0.0.0.0}"
+      TANK_BIND_IPV6: "${TANK_BIND_IPV6-::}"
+      ROUTER_REQUIRE_ADMIN: "0"
+    ports:
+      - "${ROUTER_HOST_PORT:-18768}:${PORT:-8768}"
+    volumes:
+      - router-data:/data
+      - ${ROUTER_STARTUP_DIR:-router-startup}:/startup:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      vector-db:
+        condition: service_healthy
+    networks:
+      - access
+      - vector-internal
+  vector-db:
+    image: 4my-model-router-pgvector:16.0.0-beta.1
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD: "${TANK16_POSTGRES_PASSWORD:?Set a distinct PostgreSQL admin password}"
+      TANK16_DB_PASSWORD: "${TANK16_DB_PASSWORD:?Set a strong router database password}"
+      TANK16_WEBUI_DB_PASSWORD: "${TANK16_WEBUI_DB_PASSWORD:-}"
+    volumes:
+      - vector-data:/var/lib/postgresql/data
+    networks:
+      - vector-internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d postgres"]
+      interval: 8s
+      timeout: 5s
+      retries: 15
+volumes:
+  router-data:
+  vector-data:
+  router-startup:
+networks:
+  access:
+    enable_ipv6: true
+  vector-internal:
+    internal: true

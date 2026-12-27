@@ -20,7 +20,7 @@ from sqlalchemy.dialects.mysql import LONGTEXT
 
 SCHEMA = "4my-agent-access/1"
 PRIVATE = re.compile(r"authorization|cookie|password|secret|token|api.?key|credential|invitation|signature|(?:^|[_-])key(?:$|[_-])", re.I)
-READ_OPS = {"keys.usage","status","providers.list","accounts.list","models.list","logs.list","logs.detail","logs.events",
+READ_OPS = {"keys.usage","status","providers.list","accounts.list","models.list","models.check","logs.list","logs.detail","logs.events",
             "modules.list","modules.read","models.revisions","contracts.template","contracts.list","contracts.get",
             "media.get","media.list","agent.identity","agent.logs","agent.system","agent.sources","agent.docs"}
 PAID_OPS = {"playground.run","images.generate","images.edit","chat","contracts.test","models.assist"}
@@ -214,13 +214,14 @@ class AgentControl:
 
     @staticmethod
     async def call_helper(cfg, messages):
-        from control_plane.router import _request_for_text_api, _text_response_for_api
+        from control_plane.router import _text_response_for_api
         kind = "responses" if cfg.get("endpoint_kind") == "responses" else "chat"
         path = "responses" if kind == "responses" else "chat/completions"
         headers = {"Authorization":"Bearer "+cfg["api_key"]} if cfg.get("api_key") else {}
         payload = {"model":cfg["model"],"messages":messages}
         if kind == "responses":
-            payload = _request_for_text_api(payload,"chat","responses")
+            from maintenance_model import response_input
+            payload = {"model":cfg["model"],"input":response_input(messages),"store":False}
         async with httpx.AsyncClient(timeout=180) as client:
             reply = await client.post(cfg["base_url"].rstrip("/")+"/"+path,headers=headers,json=payload)
         if reply.status_code >= 400:
@@ -359,7 +360,7 @@ class AgentControl:
         async def capabilities():
             return {"schema":SCHEMA,"version":self.version,"public_guide":self.base_path+"/agent.md",
                     "mcp":self.base_path+"/mcp","management":self.base_path+"/api/agent",
-                    "invitations":{"available":True,"expires":"never; revoke to disable","credential_download":"one-time"},
+                    "invitations":{"available":True,"expires":"follows key lifetime","credential_download":"one-time"},
                     "personal_logs":"authentication-required","captures":"redacted; 72-hour default",
                     "documentation":"exact section retrieval; RAG optional"}
         @app.get("/api/agent-control/identity")
@@ -382,11 +383,15 @@ class AgentControl:
             mode=str(payload.get("mode","read")).lower()
             if mode not in {"read","full"}: raise HTTPException(422,"Access must be read or full.")
             ident=secrets.token_urlsafe(32);now=time.time();owner=int(field(u,"id"))
-            key=self.create_router_key(owner,owner,"MCP agent "+ident[:8],mode,None)
+            try:
+                key=self.create_router_key(owner,owner,"MCP agent "+ident[:8],mode,payload.get("expires_days"))
+            except ValueError as exc:
+                raise HTTPException(422,str(exc)) from exc
+            expires=key.get("expires_at") or 0
             try:
                 with self.engine.begin() as con:
                     con.execute(insert(self.grants).values(id=ident,user_id=owner,admin_at_issue=int(is_admin(u)),
-                        mode=mode,created=now,expires=0,code_hash=hashlib.sha256(key["router_key"].encode()).hexdigest(),
+                        mode=mode,created=now,expires=expires,code_hash=hashlib.sha256(key["router_key"].encode()).hexdigest(),
                         code_cipher=self.encrypt(key["router_key"].encode()).decode(),token_hash="",state="issued",
                         router_key_id=int(key["id"])))
             except Exception:
@@ -394,8 +399,8 @@ class AgentControl:
                 except Exception:pass
                 raise
             self.event("agent-invitation",{"action":"created","mode":mode,"router_key_id":key["id"],
-                "key_suffix":key["router_key_suffix"],"expires":"never; revoke to disable"},owner)
-            return {"url":self.base_url(request)+"/agent-invite/"+ident+"/agent.md","mode":mode,"expires_at":None,
+                "key_suffix":key["router_key_suffix"],"expires":expires or None},owner)
+            return {"url":self.base_url(request)+"/agent-invite/"+ident+"/agent.md","mode":mode,"expires_at":expires or None,
                     "key_suffix":key["router_key_suffix"],
                     "warning":"The URL is a private capability. The credential is available separately once; revoke it from API keys or this screen."}
         @app.get("/agent-invite/{ident}/agent.md",include_in_schema=False)
@@ -403,10 +408,10 @@ class AgentControl:
             with self.engine.begin() as con:
                 row=con.execute(select(self.grants).where(self.grants.c.id==ident,
                     self.grants.c.state.in_(("issued","redeemed")),self.grants.c.router_key_id.is_not(None))).mappings().first()
-            if not row: raise HTTPException(410,"Agent link was revoked or is unavailable.")
+            if not row or (row["expires"] and row["expires"]<=time.time()): raise HTTPException(410,"Agent link was revoked or is unavailable.")
             detail={"mcp_url":self.base_url(request)+"/mcp","api_base":self.base_url(request),
                     "access":row["mode"],"credential_file":self.base_url(request)+"/agent-invite/"+ident+"/key.json",
-                    "credential_download":"one-time","expiration":"none; access owner can revoke the key"}
+                    "credential_download":"one-time","expires_at":row["expires"] or None}
             instructions=("\n\n## Private Tank agent connection\nUse the MCP endpoint and access level below. Download the credential file once and store its API key in the MCP client's protected credential store. Do not print, quote, log, or send the credential to a model or provider. The key belongs to the account that created this link and can be revoked in Tank under API keys or Agent access.\n\n"+chr(96)*3+"json\n"+json.dumps(detail,indent=2)+"\n"+chr(96)*3+"\n")
             doc=self.public_guide(request)+instructions
             return PlainTextResponse(doc,media_type="text/markdown",headers={"Cache-Control":"no-store, private","Referrer-Policy":"no-referrer","X-Robots-Tag":"noindex, nofollow, noarchive"})
@@ -414,14 +419,14 @@ class AgentControl:
         async def invitation_key(ident:str,request:Request):
             with self.engine.begin() as con:
                 row=con.execute(select(self.grants).where(self.grants.c.id==ident,self.grants.c.state=="issued",self.grants.c.router_key_id.is_not(None))).mappings().first()
-                if not row: raise HTTPException(410,"Credential was already downloaded, revoked, or is unavailable.")
+                if not row or (row["expires"] and row["expires"]<=time.time()): raise HTTPException(410,"Credential was already downloaded, revoked, or is unavailable.")
                 changed=con.execute(update(self.grants).where(self.grants.c.id==ident,self.grants.c.state=="issued",
                     self.grants.c.code_cipher==row["code_cipher"]).values(state="redeemed",code_cipher=""))
                 if changed.rowcount!=1: raise HTTPException(410,"Credential was already downloaded or revoked.")
             token=self.decrypt(row["code_cipher"].encode()).decode()
             self.event("agent-invitation",{"action":"credential-downloaded","mode":row["mode"],
                 "router_key_id":row["router_key_id"]},row["user_id"])
-            body=json.dumps({"api_key":token,"access":row["mode"],"api_base":self.base_url(request),
+            body=json.dumps({"api_key":token,"expires_at":row["expires"] or None,"access":row["mode"],"api_base":self.base_url(request),
                 "mcp_url":self.base_url(request)+"/mcp"},indent=2)+"\n"
             return PlainTextResponse(body,media_type="application/json",headers={"Cache-Control":"no-store, private",
                 "Pragma":"no-cache","Content-Disposition":'attachment; filename="tank-agent-credential.json"',

@@ -1,0 +1,55 @@
+name: Beta 16 release verification
+on:
+  push:
+    branches: [v16.0.0-beta.1]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify unchanged base package
+        run: |
+          python3 release-tools/package_base.py dist
+          bash -n install.sh tank16 start.sh start-docker.sh docker/vector-init.sh
+      - name: Smoke test and restart both imported images
+        shell: bash
+        run: |
+          set -euo pipefail
+          export COMPOSE_PROJECT_NAME=beta16check
+          umask 077
+          printf 'TANK16_POSTGRES_PASSWORD=%s\nTANK16_DB_PASSWORD=%s\nTANK_ADMIN_PASSWORD=%s\n' "$(openssl rand -hex 24)" "$(openssl rand -hex 24)" "$(openssl rand -hex 24)" > stack.env
+          compose() { docker compose --env-file stack.env -f "$1" "${@:2}"; }
+          trap 'compose portainer.yaml down -v || true; rm -f stack.env' EXIT
+          compose portainer-git.yaml config -q
+          compose portainer-git.yaml up --build --wait --wait-timeout 300
+          curl --fail --silent --show-error http://127.0.0.1:18768/health | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] and d["version"]=="16.0.0-beta.1"'
+          compose portainer.yaml exec -T router python -c 'from pathlib import Path; import psycopg; p=Path("/data/vector.dsn"); assert p.stat().st_mode & 0o777 == 0o600; c=psycopg.connect(p.read_text().strip()); assert c.execute("SELECT 1 - (%s::vector <=> %s::vector)",("[1,0]","[1,0]")).fetchone()[0]==1.0'
+          compose portainer.yaml exec -T router sh -ec 'test "$(id -u)" = 10001 && test -s /data/tank.v15.encryption.key && echo persistence-test >/data/restart-sentinel'
+          compose portainer.yaml down
+          docker save 4my-model-router:16.0.0-beta.1 4my-model-router-pgvector:16.0.0-beta.1 -o "$RUNNER_TEMP/beta16.tar"
+          docker image rm 4my-model-router:16.0.0-beta.1 4my-model-router-pgvector:16.0.0-beta.1
+          docker load -i "$RUNNER_TEMP/beta16.tar"
+          sed -i '/^TANK_ADMIN_PASSWORD=/d' stack.env
+          compose portainer.yaml up --wait --wait-timeout 300
+          curl -fsS http://127.0.0.1:18768/health
+          compose portainer.yaml exec -T router sh -ec 'test "$(cat /data/restart-sentinel)" = persistence-test && test -s /data/tank.v15.encryption.key'
+          compose portainer.yaml exec -T router python -c 'import psycopg; from pathlib import Path; c=psycopg.connect(Path("/data/vector.dsn").read_text().strip()); assert c.execute("SELECT extname FROM pg_extension WHERE extname=\x27vector\x27").fetchone()'
+          gzip -2 -c "$RUNNER_TEMP/beta16.tar" > dist/4my-model-router-16.0.0-beta.1-linux-amd64.tar.gz
+          cp portainer.yaml portainer-git.yaml portainer-gpu.yaml stack.env.example GITHUB-INSTALL-BETA16.md dist/
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+      - name: Publish exact pre-release after verification
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=v16.0.0-beta.1
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists; not changing it."
+            exit 1
+          fi
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "Model Router 16.0.0 beta 1" --notes-file GITHUB-INSTALL-BETA16.md --prerelease --latest=false

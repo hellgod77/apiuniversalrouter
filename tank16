@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+[[ $EUID == 0 ]] || { echo 'Use sudo tank16';exit 1; }
+cd /opt/4my-model-router-16.0.0-beta.1
+root=$PWD
+state=/var/lib/tank16
+a=$state/tank16app
+d=$state/tank16pg
+bin="$root/pg/usr/lib/postgresql/$(cat pg.major)/bin"
+export LC_ALL=C.UTF-8
+pg(){ runuser -u tank16pg -- env -i HOME="$d" PATH=/usr/bin:/bin LC_ALL=C.UTF-8 "$bin/$1" "${@:2}"; }
+app(){ runuser -u tank16app -- env -i HOME="$a" PATH="$root/.venv/bin:/usr/bin:/bin" LC_ALL=C.UTF-8 \
+ TANK_LOCALAI_ROOT="$a/localai" TANK_LOCAL_SERVICE_LOG_ROOT="$a/service-logs" TANK_CONTROL_DB="$a/control.sqlite3" TANK_STRUCTURED_LOG_DB="$a/logs.sqlite3" TANK_ENCRYPTION_KEY_FILE="$a/key" \
+ TANK_LOCAL_AUDIO_DATA_ROOT="$a/audio" TANK_LOCAL_AUDIO_SHARED_RUNTIME="$a/audio-runtime" TANK_LOCAL_SERVICE_RUNTIME_ROOT="$a/services" \
+ TANK_IMAGE_URL_CACHE_DIR="$a/media" TANK_VECTOR_MANAGED=1 TANK_VECTOR_DSN_FILE="$a/vector.dsn" TANK_EMBEDDINGS_CACHE_DIR="$a/embeddings" \
+ TANK_AUTO_INSTALL=0 TANK_SDK_AUTO_UPDATE=0 TANK_RAW_V1_CAPTURE=0 TANK_PROXY_LOG="$a/router.log" \
+ PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=2 TOKENIZERS_PARALLELISM=false PORT=8768 "$@"; }
+running(){ [[ -s "$state/router.pid" ]] && read -r pid < "$state/router.pid" && [[ $pid =~ ^[0-9]+$ ]] && [[ $(stat -c %U "/proc/$pid" 2>/dev/null) == tank16app ]] && grep -azqx 'image:app' "/proc/$pid/cmdline"; }
+dbup(){ pg pg_ctl -D "$d/data" status >/dev/null 2>&1; }
+sql(){ pg psql -Xq -h "$d" -p 55432 -d "$1" -v ON_ERROR_STOP=1 "${@:2}"; }
+dbstart(){
+ if [[ ! -e "$d/data/PG_VERSION" ]];then
+  pg initdb -D "$d/data" -E UTF8 --locale=C.UTF-8 --auth-local=peer --auth-host=scram-sha-256
+ fi
+ if ! dbup;then
+  pg pg_ctl -D "$d/data" -l "$d/postgres.log" -o "-h 127.0.0.1 -p 55432 -k $d -c shared_buffers=64MB -c max_connections=32 -c jit=off" -w start
+ fi
+ if [[ ! -e "$state/provisioned" ]];then
+  for role in router webui;do
+   password=$(cat "$state/$role.key")
+   [[ "$password" =~ ^[a-f0-9]{64}$ ]]
+   sql postgres <<SQL
+SELECT 'CREATE ROLE tank_$role LOGIN' WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='tank_$role') \gexec
+SET password_encryption='scram-sha-256';
+ALTER ROLE tank_$role PASSWORD '$password';
+SELECT 'CREATE DATABASE tank_$role OWNER tank_$role' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname='tank_$role') \gexec
+REVOKE ALL ON DATABASE tank_$role FROM PUBLIC;
+SQL
+   sql "tank_$role" -c 'CREATE EXTENSION IF NOT EXISTS vector'
+  done
+  printf 'postgresql://tank_router:%s@127.0.0.1:55432/tank_router\n' "$(cat "$state/router.key")" |app /usr/bin/tee "$a/vector.dsn" >/dev/null
+  touch "$state/provisioned"
+ fi
+}
+stop(){
+ if running;then
+  kill -TERM "$pid"
+  for n in {1..40};do if ! running;then break;fi;sleep 1;done
+  if running;then echo 'Router is draining. Wait and retry stop.';return 1;fi
+ fi
+ if dbup;then pg pg_ctl -D "$d/data" -w -m fast stop;fi
+ echo 'Stopped'
+}
+exec 9>"$state/lock"
+flock -n 9 || { echo 'Another tank16 command is running.';exit 1; }
+case "${1:-status}" in
+ start)
+  if running;then echo 'Already running';exit 0;fi
+  python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",8768))' || { echo 'Port 8768 busy';exit 1; }
+  dbstart 9>&-
+  app "$root/.venv/bin/python" -c 'import os,subprocess,sys
+with open(os.environ["HOME"]+"/console.log","ab") as log:
+ proc=subprocess.Popen([sys.executable,"-m","uvicorn","image:app","--host","127.0.0.1","--port","8768","--no-proxy-headers"],stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
+ print(proc.pid)' > "$state/router.pid" 9>&-
+  for n in {1..90};do
+   if running && curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:8768/api/v15/status 2>/dev/null |python3 -c 'import json,sys;sys.exit(json.load(sys.stdin)["versions"]["core"]!="16.0.0-beta.1")' 2>/dev/null;then
+    echo 'Router ready at http://127.0.0.1:8768. MiniLM setup continues in Admin → Vector storage.'
+    exit 0
+   fi
+   sleep 1
+  done
+  echo "Startup failed. Inspect $a/console.log";stop;exit 1;;
+ stop) stop;;
+ status)
+  if running;then echo 'Router running on 127.0.0.1:8768';else echo 'Router stopped';fi
+  if dbup;then echo 'PostgreSQL running on 127.0.0.1:55432';sql tank_router -c "select extversion as pgvector from pg_extension where extname='vector'; select to_regclass('tank_vectors.index_model') as vector_index;";else echo 'PostgreSQL stopped';fi;;
+ owui)
+  echo 'Use this private configuration only from the same network namespace. Keep the password private.'
+  echo 'VECTOR_DB=pgvector'
+  echo 'PGVECTOR_CREATE_EXTENSION=false'
+  echo "PGVECTOR_DB_URL=postgresql://tank_webui:$(cat "$state/webui.key")@127.0.0.1:55432/tank_webui"
+  echo 'RAG_EMBEDDING_ENGINE=openai'
+  echo 'RAG_OPENAI_API_BASE_URL=http://127.0.0.1:8768/v1'
+  echo 'RAG_EMBEDDING_MODEL=tank-vector-embed'
+  echo 'Set RAG_OPENAI_API_KEY to a dedicated Tank key granted tank-vector-embed.';;
+ check)
+  dbup && running || { echo 'Run sudo tank16 start first';exit 1; }
+  app "$root/.venv/bin/python" vector_check.py;;
+ *) echo 'Usage: sudo tank16 start | status | check | owui | stop';exit 2;;
+esac

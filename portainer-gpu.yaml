@@ -1,0 +1,11 @@
+# Optional Docker Compose override. Host NVIDIA container toolkit required.
+# Device exposure does not install CUDA runtimes or make FastEmbed CPU inference GPU-enabled.
+services:
+  router:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
