@@ -16,7 +16,7 @@ from sdk_refresh import activate
 activate()
 
 MODULE_ROOT = Path(__file__).resolve().parent
-MODULE_LAYOUT_VERSION = "v15.6.3-r5.20.26"
+MODULE_LAYOUT_VERSION = "v17.0.0-beta.3"
 
 # Order is part of the runtime contract. Core files establish shared state;
 # provider files add host-specific translation/callers; routes load last.

@@ -199,36 +199,6 @@ class ModelAccess:
             conn.execute("DELETE FROM legacy_model_keys WHERE key_id=?",(key_id,))
         return self.access(key_id)
 
-    def link_model(self, owner, key_id, model, enabled):
-        """Edit one direct grant without overwriting concurrent grants or groups."""
-        with self.db.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row=conn.execute("""SELECT a.selection,COALESCE(a.include_global,0)
-                FROM router_keys k LEFT JOIN key_model_access a ON k.id=a.key_id
-                WHERE k.user_id=? AND k.id=? AND k.active=1 AND (k.expires_at IS NULL OR k.expires_at>?)
-                AND NOT EXISTS(SELECT 1 FROM removed_router_keys WHERE key_id=k.id)""",
-                (owner,key_id,time.time())).fetchone()
-            if not row:
-                raise ValueError("Choose an active key on this account.")
-            direct=set(json.loads(row[0] or "[]") or [])
-            (direct.add if enabled else direct.discard)(model.casefold())
-            conn.execute("INSERT OR REPLACE INTO key_model_access VALUES (?,?,?)",
-                         (key_id,json.dumps(sorted(direct)),row[1]))
-            conn.execute("DELETE FROM legacy_model_keys WHERE key_id=?",(key_id,))
-        return self.access(key_id)
-
-    def playground_credentials(self, owner, model, selected=None):
-        for item in self.db.list_router_keys(owner):
-            if selected is not None and str(item["id"]) != selected:
-                continue
-            if not item["active"] or not item["recoverable"]:
-                continue
-            if item["access_scope"] != "full" and not self.inference_allowed(item["id"]):
-                continue
-            if str(model).casefold() in self.access(item["id"])["models"]:
-                return self.db.reveal_router_key(owner,item["id"])["router_key"]
-        raise ValueError("Choose an active inference key with access to this model.")
-
     def allow_model_for_active_keys(self,owner_id,model_id):
         model=model_id.casefold()
         with self.db.connect() as conn:

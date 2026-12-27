@@ -28,7 +28,7 @@ from .router import CAPABILITY_PATHS, ModelRouter, RouterContext, _compact_histo
 from .services import LocalServiceManager
 
 
-CONTROL_VERSION = "control-v15.6.3-r5.20.26"
+CONTROL_VERSION = "control-v17.0.0-beta.3"
 SESSION_COOKIE = "tank_v15_session"
 NO_STORE_HEADERS = {
     "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0, private",
@@ -315,15 +315,10 @@ class ControlPlane:
         memory = psutil.virtual_memory()
         disk = psutil.disk_usage(str(self.base_dir))
         telemetry = (self.dashboard.overview_stats() if compact else self.dashboard.stats()) if self.dashboard else {}
-        try:
-            adapters = psutil.net_if_addrs()
-        except (OSError, psutil.Error):
-            # Some container runtimes restrict network interface enumeration.
-            adapters = {}
         interfaces = sorted(
             {
                 address.address
-                for addresses in adapters.values()
+                for addresses in psutil.net_if_addrs().values()
                 for address in addresses
                 if address.family in (socket.AF_INET, socket.AF_INET6)
                 and not str(address.address).startswith("fe80:")
@@ -340,7 +335,7 @@ class ControlPlane:
         embeddings = getattr(self,"local_embeddings",None)
         if embeddings:
             status = embeddings.status()
-            local_engines.append({"slug":"local-embeddings","display_name":"MiniLM embeddings",
+            local_engines.append({"slug":"local-embeddings","display_name":"LocalAI BGE embeddings",
                 "last_status":"Installing" if status["installing"] else "Loaded" if status["loaded"] else
                 "Installed · loads on demand" if status["installed"] else "Not installed",
                 "health":{"online":status["loaded"]},"memory_mb":None})
@@ -1073,8 +1068,12 @@ class ControlPlane:
         self.local_audio.install_routes(app)
         from audio_library import install_audio_library
         install_audio_library(app, self)
-        # This stable speech build keeps its original engines; LocalAI stays isolated in v17.
-        self.localai = None
+        from .localai_manager import LocalAIManager
+        self.localai = LocalAIManager(self)
+        self.local_audio.native_localai=self.localai
+        self.router.native_localai=self.localai
+        if getattr(self,"local_embeddings",None):self.local_embeddings.native_localai=self.localai
+        self.localai.routes(app)
 
         if not getattr(app.state, "tank_api_request_audit_installed", False):
             @app.middleware("http")
@@ -1472,8 +1471,8 @@ class ControlPlane:
             for cap,items in sources.items():
                 many=isinstance(items,list)
                 rows=items if many else [items]
-                if not 1<=len(rows)<=12:
-                    raise HTTPException(422,"Pick between one and twelve routes per endpoint.")
+                if not 1<=len(rows)<=20:
+                    raise HTTPException(422,"Pick between one and twenty routes per endpoint.")
                 prepared[cap]=[]
                 for source in rows:
                     if not isinstance(source,dict):
@@ -1656,29 +1655,7 @@ class ControlPlane:
             owner = self.owner_for(user, user_id)
             keys = self.database.list_router_keys(owner)
             self.model_access.annotate_keys(owner, keys)
-            for key in keys:
-                if key["active"]:
-                    key["grants"]=self.model_access.access(key["id"])
             return {"items":keys}
-
-        @app.put("/api/v15/router-keys/{key_id}/link",include_in_schema=False)
-        async def link_key_model(key_id:int,request:Request,user_id:Optional[int]=None):
-            user=self.session_user(request,roles=("admin","user"),csrf=True)
-            owner=self.owner_for(user,user_id)
-            if user_id is not None and owner!=user_id:
-                raise HTTPException(403,"Select your own account.")
-            body=await request.json()
-            if not isinstance(body,dict) or not isinstance(body.get("model"),str) or type(body.get("enabled")) is not bool:
-                raise HTTPException(422,"Select a model and a link state.")
-            model=body["model"]
-            if not any(m["id"].casefold()==model.casefold() for m in self.router.assignable_catalog(owner,shared=False)):
-                raise HTTPException(422,"Only available account models can be linked here. Manage shared models in API keys.")
-            try:
-                access=self.model_access.link_model(owner,key_id,model,body["enabled"])
-            except ValueError as exc:
-                raise HTTPException(422,str(exc))
-            self.database.audit(int(user["id"]),"router_key.models","router_key",str(key_id),detail={"model":model,"enabled":body["enabled"]})
-            return {"access":access}
 
         @app.put("/api/v15/router-keys/{key_id}/scope",include_in_schema=False)
         async def set_router_key_scope(key_id: int,request: Request,user_id: Optional[int]=None):

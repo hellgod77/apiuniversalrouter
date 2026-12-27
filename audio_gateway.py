@@ -139,6 +139,8 @@ class AudioGateway:
         if (slug == "edgetts" and kind != "speech") or (slug == "whisper" and kind not in {"transcribe", "translate"}):
             raise HTTPException(422, "This engine does not support that audio operation.")
         data = data if data is not None else await self.audio.read_data(request)
+        native=getattr(self.audio,"native_localai",None)
+        if native and slug=="whisper":return await native.audio(request,kind,"faster-whisper",uid,data)
         spec = BACKENDS[slug]
         model = str(data.get("model") or spec["model"])
         if model in {spec["id"], spec["service"]}:

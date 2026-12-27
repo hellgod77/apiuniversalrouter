@@ -713,42 +713,27 @@ async def run_control_plane_playground(
     route_draft = payload.pop("_playground_route", None)
     requested_capability = str(payload.pop("_playground_capability",""))
     db = tank_control_plane.database
-    selected_key=request.query_params.get("key_id")
-    if selected_key is not None and not profile_id:
-        raise HTTPException(422,"Provider drafts use a provider credential. Select a saved model to test a router key.")
     def playground_key(model):
-        try:
-            return tank_control_plane.model_access.playground_credentials(owner_user_id,model,selected_key)
-        except ValueError as exc:
-            raise HTTPException(403,str(exc)) from exc
+        for item in db.list_router_keys(owner_user_id):
+            if not item["active"] or not item["recoverable"]:
+                continue
+            if item["access_scope"] != "full" and not tank_control_plane.model_access.inference_allowed(item["id"]):
+                continue
+            selection = tank_control_plane.model_access.access(item["id"])["models"]
+            if selection is None or str(model).casefold() in selection:
+                return db.reveal_router_key(owner_user_id,item["id"])["router_key"]
+        raise HTTPException(403,"No active inference key for this account and model.")
     draft_context = None
     router_key = ""
     capability = requested_capability
     log_provider = "router"
     query_pairs = []
-    if isinstance(profile_id,str) and profile_id.startswith("catalog:"):
-        model=profile_id.split(":",1)[1]
-        entry=next((m for m in tank_control_plane.router.assignable_catalog(owner_user_id) if m["id"]==model),None)
-        if not entry or capability not in entry.get("capabilities",[]):
-            raise HTTPException(422,"Choose a published model and supported operation.")
-        if capability=="vision":
-            from control_plane.router import _has_vision_input
-            if not _has_vision_input(payload.get("messages")):
-                raise HTTPException(422,"Attach an image to test vision.")
-            capability="chat"
-        if capability not in CAPABILITY_PATHS:
-            raise HTTPException(422,"Unsupported catalog operation.")
-        router_key=playground_key(model)
-        payload["model"]=model
-        transport_path="/v1"+CAPABILITY_PATHS[capability]
-        headers={"Authorization":"Bearer "+router_key,"Content-Type":"application/json","X-Tank-Playground":"1"}
-    elif profile_id == "local-decisions":
+    if profile_id == "local-decisions":
         from local_decisions import MODEL_ID
         capability = "decisions"
         payload["model"] = MODEL_ID
         transport_path = "/v1/decisions"
-        router_key=playground_key(MODEL_ID)
-        headers = {"Authorization":"Bearer " + router_key,
+        headers = {"Authorization":"Bearer " + playground_key(MODEL_ID),
                    "Content-Type":"application/json", "X-Tank-Playground":"1"}
     elif profile_id == "local-embedding":
         local_embeddings = getattr(tank_control_plane, "local_embeddings", None)
@@ -788,12 +773,7 @@ async def run_control_plane_playground(
                      if "router:"+str(item["id"])==profile_id and item["enabled"]),None)
         if not tree:
             raise HTTPException(404,"Router model not found.")
-        if requested_capability=="vision" and "vision" in tree["bindings"]:
-            from control_plane.router import _has_vision_input
-            if not _has_vision_input(payload.get("messages")):
-                raise HTTPException(422,"Attach an image to test vision.")
-            requested_capability=capability="chat"
-        elif requested_capability not in CAPABILITY_PATHS or requested_capability not in tree["bindings"]:
+        if requested_capability not in CAPABILITY_PATHS or requested_capability not in tree["bindings"]:
             raise HTTPException(422,"Choose an operation bound to this router model.")
         payload["model"] = tree["public_id"]
         transport_path = "/v1"+CAPABILITY_PATHS[requested_capability]
@@ -808,11 +788,6 @@ async def run_control_plane_playground(
         if not profile:
             raise HTTPException(status_code=404, detail="Saved model profile was not found for this account.")
         capability = str(profile.get("capability") or "")
-        if requested_capability=="vision":
-            from control_plane.router import _has_vision_input
-            if not profile.get("query_controls",{}).get("vision_input") or not _has_vision_input(payload.get("messages")):
-                raise HTTPException(422,"Choose a vision model and attach an image.")
-            capability="chat"
         endpoint = CAPABILITY_PATHS.get(capability)
         if not endpoint:
             raise HTTPException(status_code=400, detail=f"Unsupported playground capability '{capability}'.")
@@ -942,7 +917,7 @@ async def run_control_plane_playground(
     else:
         address = (request.client.host,request.client.port) if request.client else ("127.0.0.1",0)
         transport = httpx.ASGITransport(app=app,client=address)
-        async with httpx.AsyncClient(transport=transport, trust_env=False, base_url="http://tank-playground") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://tank-playground") as client:
             response = await client.post(transport_path, params=query_pairs, headers=headers,
                                          **(multipart or {"json":payload}))
     playground_request_id = response.headers.get("x-request-id")
@@ -1506,13 +1481,8 @@ def create_bind_sockets() -> List[socket.socket]:
 def listener_access_urls(port: int) -> List[str]:
     import psutil
 
-    try:
-        adapters = psutil.net_if_addrs()
-    except (OSError, psutil.Error):
-        # Some container runtimes restrict network interface enumeration.
-        adapters = {}
     urls = set()
-    for addresses in adapters.values():
+    for addresses in psutil.net_if_addrs().values():
         for address in addresses:
             value = str(address.address or "").strip()
             if not value or value in ("0.0.0.0", "::"):

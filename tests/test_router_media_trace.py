@@ -3,7 +3,6 @@ import base64
 import json
 
 import httpx
-from fastapi import FastAPI
 from starlette.requests import Request
 
 from control_plane.router import RouterContext, forward_profile_request
@@ -21,7 +20,7 @@ def make_request(path, payload, query=""):
         return {"type": "http.request", "body": body, "more_body": False}
 
     return Request({
-        "app": FastAPI(), "type": "http", "http_version": "1.1", "method": "POST", "scheme": "https",
+        "type": "http", "http_version": "1.1", "method": "POST", "scheme": "https",
         "path": path, "raw_path": path.encode(), "query_string": query.encode(),
         "root_path": "", "headers": [(b"content-type", b"application/json"),
                                       (b"authorization", b"Bearer client-key")],

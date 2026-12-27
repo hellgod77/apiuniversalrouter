@@ -213,7 +213,6 @@
         status.textContent="";save.disabled=false;
       }catch(error){status.textContent="Could not load presets. "+error.message;}
     }
-    window.TankImageSettings.loadPresets=load;
     tab.addEventListener("click",load);
     form.onsubmit=async event=>{
       event.preventDefault();

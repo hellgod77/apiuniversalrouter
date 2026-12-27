@@ -426,7 +426,7 @@ window.TankStudio = (() => {
     function showFields(){
       const image=op.value.startsWith("images.");
       const video=op.value.startsWith("video.");
-      const file=op.value==="vision" || image || video || ["audio.translate","audio.transcribe"].includes(op.value);
+      const file=image || video || ["audio.translate","audio.transcribe"].includes(op.value);
       const media=image || video;
       const fields={playground_size:media,playground_count:media,attachment:file,
         playground_response_format:media||op.value==="audio.speech",

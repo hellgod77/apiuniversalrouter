@@ -209,3 +209,9 @@ dialog.permissions {width:min(680px,96vw)!important;max-height:92dvh;overflow:au
 #compositionRows :is(label,select,input,details,summary){min-width:0;max-width:100%;overflow-wrap:anywhere}
 #compositionRows [role=status]{grid-column:1/-1}
 .catalog-footer{display:flex;flex-wrap:wrap;gap:6px}
+
+#betaModules {margin-bottom:1rem}
+#betaModules .formactions{flex-wrap:wrap;border-bottom:1px solid var(--line);padding-block:12px}
+#betaModules strong{flex:1 1 100%;overflow-wrap:anywhere}
+#page-local-inference [data-panel=available], #availableEngines {display:none!important}
+#page-local-inference:has(#betaModules:not([hidden])) #serviceList {display:none}

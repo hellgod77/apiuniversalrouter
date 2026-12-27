@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-RELEASE_TAG="15.6.3-r5.20.26"
+RELEASE_TAG="17.0.0-beta.3"
 ARCHIVE=""
 INSTALL_DIR="${TANK_INSTALL_DIR:-/opt/4my-model-router-${RELEASE_TAG}}"
 SERVICE_NAME="${TANK_SERVICE_NAME:-4my-model-router-${RELEASE_TAG}}"
-PORT_VALUE="${TANK_PORT:-8766}"
+PORT_VALUE="${TANK_PORT:-8767}"
 BASE_PATH_VALUE="${TANK_BASE_PATH:-}"
 
 usage() {
@@ -102,6 +102,8 @@ Environment=TANK_SERVICE_UNIT=${SERVICE_NAME}.service
 Environment=PORT=${PORT_VALUE}
 Environment=TANK_BASE_PATH=${BASE_PATH_VALUE}
 Environment=TANK_PUBLIC_BASE_PATH=${BASE_PATH_VALUE}
+Environment=TANK_LOCALAI_ROOT=${DATA_DIR}/localai
+Environment=TANK_LOCALAI_UNIT=${SERVICE_NAME}-localai.service
 Environment=TANK_CONTROL_DB=${DATA_DIR}/tank.v15.control.sqlite3
 Environment=TANK_STRUCTURED_LOG_DB=${DATA_DIR}/image.v15.dashboard.sqlite3
 Environment=TANK_IMAGE_URL_CACHE_DIR=${DATA_DIR}/url-media

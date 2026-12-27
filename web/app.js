@@ -62,7 +62,6 @@ const CAPABILITY_PATHS = {
   "video.edit": "/videos/edits",
 };
 const PLAYGROUND_DEFAULTS = {
-  vision:{endpoint:"chat/completions",attachment:"image",payload:{messages:[{role:"user",content:"Describe this image."}]}},
   "images.generate": {endpoint: "images/generations", attachment: "", payload: {prompt: "Describe the image", response_format: "b64_json"}},
   "images.edit": {endpoint: "images/edits", attachment: "images", payload: {prompt: "Describe the edit", images: [], response_format: "b64_json"}},
   "audio.speech": {endpoint: "audio/speech", attachment: "", payload: {input: "Text to speak", voice: "alloy", response_format: "mp3"}},
@@ -86,7 +85,7 @@ function syncPlaygroundBasics(form) {
   let payload = defaults.payload;
   try { payload = JSON.parse(form.elements.payload.value || "{}"); } catch (_) { /* Advanced JSON reports its own validation error on Run. */ }
   const textKey = playgroundTextKey(form.elements.capability.value);
-  form.elements.playground_text.value = String(["chat","vision"].includes(form.elements.capability.value)
+  form.elements.playground_text.value = String(form.elements.capability.value === "chat"
     ? payload.messages?.find(message => message.role === "user")?.content || "" : payload[textKey] || "");
   form.elements.playground_size.value = String(payload.size || payload.resolution || "");
   form.elements.playground_response_format.value = String(payload.response_format || "");
@@ -103,29 +102,20 @@ function applyPlaygroundBasics(form, payload) {
   if (Object.keys(exif).length) payload.output_exif = {...payload.output_exif,...exif};
   const textKey = playgroundTextKey(form.elements.capability.value);
   const text = form.elements.playground_text.value.trim();
-  if (text && ["chat","vision"].includes(form.elements.capability.value)) {
-    if(!Array.isArray(payload.messages))payload.messages=[];
-    const last=payload.messages.at(-1);
-    if(last?.role==="user")last.content=text;
-    else payload.messages.push({role:"user",content:text});
+  if (text && form.elements.capability.value === "chat") {
+    const context = Array.isArray(payload.messages) ? payload.messages.filter(message => message.role !== "user") : [];
+    payload.messages = [...context,{role:"user",content:text}];
   } else if (text) payload[textKey] = text;
-  const cap=form.elements.capability.value;
-  if(!text&&!["audio.transcribe","audio.translate"].includes(cap))throw Error("Enter your request first.");
-  if(["chat","vision","responses","completions"].includes(cap)){
-    if(form.elements.chat_temp.value)payload.temperature=Number(form.elements.chat_temp.value);
-    if(form.elements.chat_limit.value)payload[cap==="responses"?"max_output_tokens":"max_tokens"]=Number(form.elements.chat_limit.value);
-  }
-  if(cap==="audio.speech"&&form.elements.speech_voice.value.trim())payload.voice=form.elements.speech_voice.value.trim();
   const size = form.elements.playground_size.value.trim();
   if (size) payload.size = size;
   else delete payload.size;
   const responseFormat = form.elements.playground_response_format.value;
   if (responseFormat) payload.response_format = responseFormat;
-  else if(["audio.speech","images.generate","images.edit","video.generate","video.edit"].includes(cap))delete payload.response_format;
+  else delete payload.response_format;
   const count = Number(form.elements.playground_count.value || 0);
   if (count) payload.n = count;
-  else if(cap.startsWith("images.")||cap.startsWith("video."))delete payload.n;
-  if(payload.stream===true)throw Error("Model tests display complete responses. Turn off stream in Extra request fields.");
+  else delete payload.n;
+  form.elements.payload.value = pretty(payload);
   return payload;
 }
 
@@ -558,7 +548,19 @@ async function loadModelCatalog() {
   if (state.user) {renderProfiles();renderPlayground();}
 }
 
-function renderModelHub(){window.Desk?.render();}
+function renderModelHub() {
+  const target = $("#modelHubCatalog");
+  if (!target) return;
+  const rows = state.catalog || [];
+  
+  const card = (item) => {
+    const capability = item.capability || (item.capabilities || []).join(", ") || "routed model";
+    const ready = item.ready === false ? (item.id === "sentence-transformers/all-MiniLM-L6-v2" ? "Loads on first request" : "Install or start in Local engines") : "Available";
+    const readiness = item.ready === false ? "warn" : "ok";
+    return `<div class="listrow"><div><b>${esc(item.name || item.label || item.id)}</b><small>${esc(item.id)}</small></div><div><span class="badge">${esc(capability)}</span><small>${esc(item.runtime || item.owned_by || "cloud route")}</small></div><div><span class="badge ${readiness}">${ready}</span></div></div>`;
+  };
+  target.innerHTML = rows.length ? rows.map(card).join("") : `<div class="empty"><b>No models were returned for this router key.</b><small>Sign in and configure a local engine or a cloud route.</small></div>`;
+}
 
 function renderQueryBuilder() {
   const select = $("#queryRoute");
@@ -616,10 +618,8 @@ function selectQueryRoute(key) {
 function setSignedIn(user, csrf) {
   if (!user) {
     closeRequestStream();
-    state.assistantMessages=[];state.assistantConversationId="";$("#assistantMessages").replaceChildren();
-    $("#quickCloud").reset();$("#accountForm").reset();$("#profileForm").reset();$("#assistantForm").reset();
-    state.catalog=[];state.keys=[];state.users=[];state.profiles=[];state.modelRouters=[];state.accounts=[];state.learnedRoutes=[];
-    state.playgroundProfileId="";delete $("#playgroundForm").dataset.loadedSelection;
+    state.catalog=[];
+    state.playgroundProfileId="";
     $("#playgroundResult").replaceChildren();
     $("#playgroundReview").replaceChildren();
     $("#playgroundForm").reset();
@@ -650,8 +650,6 @@ function setSignedIn(user, csrf) {
   if (!user && !["status", "endpoints"].includes(state.activePage)) state.activePage = "status";
   switchPage(state.activePage, false);
   if (user?.role === "admin") loadMediaCache().catch(console.error);
-  for(const b of $$("[data-routing-help]"))if(b.textContent.trim()==="Ask Router AI"||b.textContent.trim()==="Setup guide")b.textContent=user?.role==="admin"?"Ask Router AI":"Setup guide";
-  for(const b of $$("[data-open-composition]"))b.disabled=!!viewer;
   if (user) loadModelCatalog().catch(error=>toast(error.message,true));
 }
 
@@ -676,7 +674,7 @@ function switchPage(page, scroll = true) {
     panel.classList.toggle("active", active);
   });
   $("#adminScopeBar").hidden = !(
-    state.user?.role === "admin" && ["models", "workspace", "cloud", "logs", "playground"].includes(selected)
+    state.user?.role === "admin" && ["models", "workspace", "cloud", "logs"].includes(selected)
   );
   TankStudio.pageOpened(selected);
   if (selected === "cloud" && state.user) scheduleCloudDiscovery();
@@ -729,7 +727,6 @@ async function restoreSession() {
     return;
   }
   setSignedIn(data.user, data.csrf_token);
-  if(state.activePage==="status")switchPage("models",false);
   state.keys = data.router_keys || [];
   try {
     await loadPrivateData();
@@ -809,35 +806,29 @@ function renderPlayground() {
   const select = form.elements.profile_id;
   const current = state.playgroundProfileId;
   const localEmbeddingId = "local-embedding";
-  const localAudio = state.catalog.filter(item=>item.installed && ["audio.speech","audio.transcribe"].includes(item.capability) && !item.profiles && !item.router_tree);
-  const extra = state.catalog.filter(m=>!m.profiles && !localAudio.includes(m) &&
-    (!m.router_tree||m.global_model) && !["tank-decisions","sentence-transformers/all-MiniLM-L6-v2"].includes(m.id)
-    && m.installed!==false && m.capabilities?.some(cap=>PLAYGROUND_DEFAULTS[cap]));
+  const localAudio = state.catalog.filter(item=>String(item.owned_by || item.provider || "").startsWith("local-") &&
+    item.installed && ["audio.speech","audio.transcribe"].includes(item.capability));
   const learned = state.learnedRoutes;
   const trees = state.modelRouters.filter(item => item.enabled && Object.keys(item.bindings || {}).some(cap => PLAYGROUND_DEFAULTS[cap]));
-  const knownSelection = extra.some(m=>"catalog:"+m.id===current)||current==="local-decisions" || trees.some(item => "router:"+item.id === current) || current === localEmbeddingId || state.profiles.some((profile) => String(profile.id) === String(current)) || learned.some((item) => item._playgroundId === current) || localAudio.some((item) => localAudioPlaygroundId(item) === current);
-  select.innerHTML = `<option value="">Try an unsaved provider model</option><optgroup label="Built-in local models"><option value="local-decisions">Tank decisions</option><option value="${localEmbeddingId}">sentence-transformers/all-MiniLM-L6-v2 · local CPU embeddings</option>${localAudio.map((item) => `<option value="${esc(localAudioPlaygroundId(item))}">${esc(item.id)} · ${esc(item.capability)}</option>`).join("")}</optgroup><optgroup label="Shared and local catalog">${extra.map(m=>`<option value="catalog:${esc(m.id)}">${esc(m.id)}</option>`).join("")}</optgroup><optgroup label="Named router models">${trees.map(item => `<option value="router:${item.id}">${esc(item.public_id)}</option>`).join("")}</optgroup><optgroup label="Saved model profiles">${state.profiles.filter(p=>p.enabled&&!p.query_controls?.router_component).map((profile) => `<option value="${profile.id}">${esc(profile.public_id)} · ${esc(profile.capability)}</option>`).join("") || '<option disabled>No saved model profiles yet</option>'}</optgroup><optgroup label="Successful learned routes">${learned.map((item) => `<option value="${esc(item._playgroundId)}">${esc(item.provider)} · ${esc(item.model)} · ${esc(item.capability)} · ${Number(item.success_count || 0)} completed</option>`).join("") || '<option disabled>No successful routes recorded yet</option>'}</optgroup>`;
+  const knownSelection = trees.some(item => "router:"+item.id === current) || current === localEmbeddingId || state.profiles.some((profile) => String(profile.id) === String(current)) || learned.some((item) => item._playgroundId === current) || localAudio.some((item) => localAudioPlaygroundId(item) === current);
+  select.innerHTML = `<option value="">Set up a new model below</option><optgroup label="Built-in local models"><option value="${localEmbeddingId}">sentence-transformers/all-MiniLM-L6-v2 · local CPU embeddings</option>${localAudio.map((item) => `<option value="${esc(localAudioPlaygroundId(item))}">${esc(item.id)} · ${esc(item.capability)}</option>`).join("")}</optgroup><optgroup label="Named router models">${trees.map(item => `<option value="router:${item.id}">${esc(item.public_id)}</option>`).join("")}</optgroup><optgroup label="Saved model profiles">${state.profiles.map((profile) => `<option value="${profile.id}">${esc(profile.public_id)} · ${esc(profile.capability)}</option>`).join("") || '<option disabled>No saved model profiles yet</option>'}</optgroup><optgroup label="Successful learned routes">${learned.map((item) => `<option value="${esc(item._playgroundId)}">${esc(item.provider)} · ${esc(item.model)} · ${esc(item.capability)} · ${Number(item.success_count || 0)} completed</option>`).join("") || '<option disabled>No successful routes recorded yet</option>'}</optgroup>`;
   select.value = knownSelection ? String(current) : "";
   state.playgroundProfileId = select.value;
   const selected = state.profiles.find((profile) => String(profile.id) === select.value);
   const learnedRoute = learned.find((item) => item._playgroundId === select.value);
-  const localDecision=select.value==="local-decisions";
   const localEmbedding = select.value === localEmbeddingId;
   const localAudioModel = localAudio.find((item) => localAudioPlaygroundId(item) === select.value);
-  const other=extra.find(m=>"catalog:"+m.id===select.value);
-  const tree = other?{public_id:other.id,bindings:Object.fromEntries(other.capabilities.map(cap=>[cap,[]]))}:trees.find(item => "router:"+item.id === select.value);
+  const tree = trees.find(item => "router:"+item.id === select.value);
   const validOps = tree ? Object.keys(tree.bindings).filter(cap => PLAYGROUND_DEFAULTS[cap])
     : selected ? state.profiles.filter(profile => profile.enabled && profile.public_id === selected.public_id).map(profile => profile.capability)
     : [];
   const requestedOp = form.elements.capability.value;
-  if(selected?.query_controls?.vision_input===true)validOps.push("vision");
-  const capability = selected&&requestedOp==="vision"&&validOps.includes("vision")?"vision":localDecision?"decisions":localEmbedding ? "embeddings" : (localAudioModel?.capability || learnedRoute?.capability || selected?.capability ||
-    (tree && !validOps.includes(requestedOp) ? validOps[0] : requestedOp==="vision"&&!tree?"chat":requestedOp) || "images.generate");
+  const capability = localEmbedding ? "embeddings" : (localAudioModel?.capability || learnedRoute?.capability || selected?.capability ||
+    (tree && !validOps.includes(requestedOp) ? validOps[0] : requestedOp) || "images.generate");
   const setupChanged = form.dataset.loadedSelection !== select.value || form.dataset.loadedOperation !== capability;
   form.dataset.loadedSelection = select.value;
   form.dataset.loadedOperation = capability;
-  for (const option of form.elements.capability.options) option.disabled = tree||selected ? !validOps.includes(option.value) :
-    localEmbedding||localDecision||localAudioModel||learnedRoute ? option.value!==capability : option.value==="vision";
+  for (const option of form.elements.capability.options) option.disabled = Boolean((tree || selected) && !validOps.includes(option.value));
   form.elements.capability.value = capability;
   const previousProvider = form.elements.provider_slug.value;
   const previousAccount = form.elements.provider_account_id.value;
@@ -850,23 +841,20 @@ function renderPlayground() {
     form.elements.attachment_key.value = PLAYGROUND_DEFAULTS[capability].attachment;
     form.elements.query_controls.value = "{}";
     form.elements.provider_params.value = "{}";
-  } else if(localDecision){
-    form.elements.provider_model.value="tank-decisions";
-    form.elements.query_controls.value=form.elements.provider_params.value="{}";
   } else if (localEmbedding) {
     form.elements.provider_model.value = "sentence-transformers/all-MiniLM-L6-v2";
     form.elements.endpoint_path.value = "embeddings";
     form.elements.attachment_key.value = "";
     form.elements.query_controls.value = "{}";
     form.elements.provider_params.value = "{}";
-
+    form.elements.payload.value = pretty(PLAYGROUND_DEFAULTS.embeddings.payload);
   } else if (localAudioModel) {
     form.elements.provider_model.value = localAudioModel.id;
     form.elements.endpoint_path.value = PLAYGROUND_DEFAULTS[capability]?.endpoint || "";
     form.elements.attachment_key.value = PLAYGROUND_DEFAULTS[capability]?.attachment || "";
     form.elements.query_controls.value = "{}";
     form.elements.provider_params.value = "{}";
-
+    form.elements.payload.value = pretty(PLAYGROUND_DEFAULTS[capability]?.payload || {});
   } else if (learnedRoute) {
     const pattern = learnedRoute.query_patterns?.[0] || {};
     form.elements.provider_slug.value = learnedRoute.provider || "";
@@ -875,14 +863,14 @@ function renderPlayground() {
     form.elements.attachment_key.value = capability === "images.edit" ? (pattern.image_key || learnedRoute.image_keys?.[0] || "images") : "";
     form.elements.query_controls.value = pretty(pattern.controls || {});
     form.elements.provider_params.value = pretty(pattern.provider_params || {});
-
+    form.elements.payload.value = pretty(PLAYGROUND_DEFAULTS[capability]?.payload || {});
   } else if (selected) {
     const account = state.accounts.find(item => String(item.id) === String(selected.provider_account_id));
     if (account) form.elements.provider_slug.value = account.provider_slug;
   }
   form.elements.provider_account_id.innerHTML = '<option value="">Use a request-only key</option>' + state.accounts.filter(account => account.provider_slug === form.elements.provider_slug.value && account.enabled).map(account => `<option value="${account.id}">${esc(account.label)}</option>`).join("");
   if ([...form.elements.provider_account_id.options].some(option => option.value === previousAccount)) form.elements.provider_account_id.value = previousAccount;
-  if (learnedRoute && setupChanged) {
+  if (learnedRoute) {
     const account = state.accounts.find((item) => item.provider_slug === learnedRoute.provider && item.enabled);
     if (account) form.elements.provider_account_id.value = String(account.id);
   }
@@ -897,16 +885,12 @@ function renderPlayground() {
     applyPlaygroundCapabilityDefaults(capability, false);
   }
   if (setupChanged) {
-    if(select.value)form.elements.temporary_key.value="";
-    if(!select.value)form.elements.attachment_key.value=PLAYGROUND_DEFAULTS[capability]?.attachment||"";
-    form.elements.chat_limit.value=form.elements.chat_temp.value="";
-    form.elements.speech_voice.value=capability==="audio.speech"?"alloy":"";
     form.elements.payload.value = pretty(PLAYGROUND_DEFAULTS[capability]?.payload || {});
     syncPlaygroundBasics(form);
   }
   const draftReady = Boolean(form.elements.provider_slug.value && (form.elements.provider_account_id.value || form.elements.temporary_key.value.trim()) && form.elements.provider_model.value.trim());
   updateTestFields();
-  const localModel = localDecision || localEmbedding || Boolean(localAudioModel);
+  const localModel = localEmbedding || Boolean(localAudioModel);
   const run = form.querySelector("button[type=submit]");
   run.disabled = Boolean(run.dataset.running) || (!localModel && !tree && !selected && !draftReady) || state.user?.role === "viewer";
   $("#playgroundRouteHint").textContent = learnedRoute
@@ -914,8 +898,7 @@ function renderPlayground() {
     : localModel ? "Built-in local model selected. It runs through the router and needs no provider account."
       : tree ? "Choose one of this model’s bound operations."
         : selected ? "This run uses the saved provider connection and settings."
-        : "Choose a successful route or local model. For a new model, open Provider setup and select a connection and model.";
-  window.Desk?.test();
+        : "Choose a successful route or local model. For a new model, open Advanced setup and fill the provider details once.";
 }
 
 function applyPlaygroundCapabilityDefaults(capability, replacePayload = true) {
@@ -1100,7 +1083,7 @@ function renderModelRouters() {
     {id:"local:audio:pocket-tts", capability:"audio.speech", display_name:"Pocket TTS", provider_slug:"Local audio", provider_model:"pocket-tts"},
     {id:"local:audio:edge-tts", capability:"audio.speech", display_name:"Edge TTS", provider_slug:"Local audio", provider_model:"edge-tts"},
     {id:"local:decisions:rules",capability:"decisions",display_name:"Tank rules",provider_slug:"Built in",provider_model:"tank-decisions"},
-    {id:"local:embeddings:minilm", capability:"embeddings", display_name:"MiniLM embeddings", provider_slug:"Local vector", provider_model:"sentence-transformers/all-MiniLM-L6-v2"},
+    {id:"local:embeddings:minilm", capability:"embeddings", display_name:"LocalAI BGE embeddings", provider_slug:"Local vector", provider_model:"sentence-transformers/all-MiniLM-L6-v2"},
   ];
   $("#routerBindings").innerHTML = ROUTER_CAPABILITIES.map(([key, label, caps]) => {
     const choices = state.profiles.filter(profile => profile.enabled &&
@@ -1159,7 +1142,7 @@ function renderSavedModelCards(editable=state.user?.role!=="viewer") {
     const settings=rows.length===1 ? '<button type="button" data-edit-profile="'+first.id+'">Edit</button>'+
       '<button type="button" class="danger" data-delete-profile="'+first.id+'">Delete</button>'
       : '<details><summary>Route settings</summary>'+rows.map(editActions).join("")+'</details>';
-    const keys=state.user?.role!=="viewer"?'<button type="button" data-model-keys="profile:'+first.id+'">API keys</button>':"";
+    const keys=state.user?.role==="admin"?'<button type="button" data-model-keys="profile:'+first.id+'">API keys</button>':"";
     return '<div class="listrow"><div><b>'+esc(first.display_name || first.public_id)+'</b><small>'+esc(first.public_id)+'</small></div>'+
       '<div><small>'+esc(caps.map(cap=>cap==="vision"?"Vision":cloudCaps[cap] || cap).join(" · "))+
       '</small><small>'+esc(sources)+'</small></div><div class="actions"><button type="button" data-test-profile="'+first.id+
@@ -1203,8 +1186,7 @@ async function refreshKeySummary() {
 }
 function renderKeys() {
   prepareKeyCreator();
-  window.Desk?.render();window.Desk?.test();
-  $("#keyList").innerHTML = state.keys.map((key) => `<div class="listrow"><div><b>${esc(key.name)}</b><small>${esc(key.key_prefix)}…${esc(key.key_suffix)}</small></div><div><span class="badge ${key.active ? "ok" : "warn"}">${key.active ? "Active" : "Revoked/expired"}</span><small>${esc(key.inference_enabled ? "inference + read diagnostics" : (key.access_scope || "full"))} access · ${key.recoverable ? "encrypted recovery" : "legacy hash-only"}</small><small>${esc(keyPermissionsLabel(key))}</small></div><div><small>Last used ${formatDate(key.last_used_at)} · expires ${key.expires_at ? formatDate(key.expires_at) : "never"}</small>${key.active?`<button type="button" class="secondary" data-key-models="${key.id}">View models</button>`:""}<button type="button" class="secondary" data-key-usage="${key.id}">Usage and limits</button><button type="button" class="secondary" data-model-access="${key.id}">Model access</button>${key.active ? `<button class="secondary" type="button" data-revoke-router-key="${key.id}">Revoke</button>` : `<button class="secondary" type="button" data-remove-router-key="${key.id}">Remove</button>`}</div></div>`).join("") || `<div class="empty">No router key exists.</div>`;
+  $("#keyList").innerHTML = state.keys.map((key) => `<div class="listrow"><div><b>${esc(key.name)}</b><small>${esc(key.key_prefix)}…${esc(key.key_suffix)}</small></div><div><span class="badge ${key.active ? "ok" : "warn"}">${key.active ? "Active" : "Revoked/expired"}</span><small>${esc(key.inference_enabled ? "inference + read diagnostics" : (key.access_scope || "full"))} access · ${key.recoverable ? "encrypted recovery" : "legacy hash-only"}</small><small>${esc(keyPermissionsLabel(key))}</small></div><div><small>Last used ${formatDate(key.last_used_at)} · expires ${key.expires_at ? formatDate(key.expires_at) : "never"}</small><button type="button" class="secondary" data-key-usage="${key.id}">Usage and limits</button><button type="button" class="secondary" data-model-access="${key.id}">Model access</button>${key.active ? `<button class="secondary" type="button" data-revoke-router-key="${key.id}">Revoke</button>` : `<button class="secondary" type="button" data-remove-router-key="${key.id}">Remove</button>`}</div></div>`).join("") || `<div class="empty">No router key exists.</div>`;
   const ownAccount = selectedOwnerId() === Number(state.user?.id || 0);
   const picker = $("#keyPicker");
   const previous = picker.value;
@@ -1394,7 +1376,7 @@ function renderAdminScope() {
 
 $("#showDisabledUsers").addEventListener("change", renderUsers);
 function renderUsers() {
-  $("#userList").innerHTML = state.users.filter(user => user.active || $("#showDisabledUsers").checked).map((user) => `<div class="listrow"><div><b>${esc(user.display_name || user.username)}</b><small>${esc(user.username)}</small></div><div><span class="badge ${user.active ? "ok" : "warn"}">${esc(user.role)}</span>${user.stale_90d ? '<span class="badge fail">stale &gt;90d</span>' : ''}<small>${user.key_count} active key(s) · last activity ${formatDate(user.last_activity_at || user.last_login_at)}</small></div><div class="actions"><button type="button" data-owner-models="${user.id}">Models & keys</button><button type="button" data-toggle-user="${user.id}" data-active="${user.active ? "1" : "0"}">${user.active ? "Disable" : "Enable"}</button><button type="button" data-reset-password="${user.id}">Reset password</button></div></div>`).join("");
+  $("#userList").innerHTML = state.users.filter(user => user.active || $("#showDisabledUsers").checked).map((user) => `<div class="listrow"><div><b>${esc(user.display_name || user.username)}</b><small>${esc(user.username)}</small></div><div><span class="badge ${user.active ? "ok" : "warn"}">${esc(user.role)}</span>${user.stale_90d ? '<span class="badge fail">stale &gt;90d</span>' : ''}<small>${user.key_count} active key(s) · last activity ${formatDate(user.last_activity_at || user.last_login_at)}</small></div><div class="actions"><button type="button" data-toggle-user="${user.id}" data-active="${user.active ? "1" : "0"}">${user.active ? "Disable" : "Enable"}</button><button type="button" data-reset-password="${user.id}">Reset password</button></div></div>`).join("");
 }
 
 function renderProviders() {
@@ -1462,8 +1444,6 @@ function resetForm(form) {
     form.elements.query_controls.value = "{}";
     form.elements.provider_params.value = "{}";
     form.elements.payload.value = pretty({prompt: "Describe the request", response_format: "b64_json"});
-    state.playgroundProfileId="";delete form.dataset.loadedSelection;
-    $("#playgroundReview").replaceChildren();renderPlayground();
     $("#playgroundResult").textContent = "Choose a saved profile or draft a provider route.";
   }
   $(".formerror", form).textContent = "";
@@ -1697,28 +1677,15 @@ document.addEventListener("click", async (event) => {
   if (!button) return;
   if (button.dataset.authRequired && !state.user) { openAuthDialog(); return; }
   try {
-    if(button.dataset.ownerModels){
-      switchPage("models");$("#adminScope").value=button.dataset.ownerModels;
-      $("#adminScope").dispatchEvent(new Event("change"));return;
-    }
     if (button.hasAttribute("data-route-checks")) await openRouteChecks();
     if (button.dataset.checkModel) await openRouteChecks(button.dataset.checkModel);
     if (button.hasAttribute("data-open-composition")) {
-      if(state.user.role==="viewer")return;
+      if(!state.profiles.length || !state.accounts.length)await loadPrivateData(false);
       window.TankCombined.open(button.closest("#decisionsStudio") ?
         {source:{decisions:{profile_id:"local:decisions:rules"}}}:undefined);
     }
     if (button.dataset.composeRouter) window.TankCombined.open({id:button.dataset.composeRouter});
     if (button.dataset.routingHelp) {
-      if(state.user?.role!=="admin"){
-        const guide={"1 · Connect":"Save a provider connection or use a local engine.",
-          "2 · Build":"Choose Create model and give it one public ID. Add Chat for messages, Vision for attached images or separate Generate and Edit operations. Add routes in priority order.",
-          "3 · Grant":"Save and link an active inference key for this account. A read-only key needs inference permission.",
-          "4 · Test":"Click Test next to a key, select the operation and review inputs before running. Inference may incur provider charges.",
-          "Router AI":"For a live diagnosis ask your administrator to use Router AI with this topic: "+button.dataset.routingHelp};
-        showDetail("Setup guide",Object.entries(guide).map(([title,value])=>title+"\n"+value).join("\n\n"));
-        $("#copyDetail").hidden=true;return;
-      }
       $("#askInternalAI").click();
       $("#assistantForm [name=message]").value="Help with "+button.dataset.routingHelp+".";
     }
@@ -1757,14 +1724,11 @@ document.addEventListener("click", async (event) => {
       renderPlayground();
     }
     if (button.dataset.openWorkPanel) {
-      closeSidebarAfterNavigation();
       const name = button.dataset.openWorkPanel;
       const page = ["accounts","discover","profiles","router-models","learned","llm"].includes(name) ? "cloud" : "workspace";
       switchPage(page);
       const scope = $("#page-" + page);
       if(page==="workspace")TankStudio.workspace(name);
-      if(name==="llm")loadHelperDiscovery();
-      if(name==="tools")loadNamedTools().catch(error=>toast(error.message,true));
       $$("[data-panel]",scope).forEach(item => item.classList.toggle("active",item.dataset.panel === name));
       $$("[data-work-panel]",scope).forEach(panel => panel.classList.toggle("active",panel.dataset.workPanel === name));
     }
@@ -1772,15 +1736,9 @@ document.addEventListener("click", async (event) => {
     if (button.hasAttribute("data-close-pair")) $("#pairedMediaDialog").close();
     if (button.hasAttribute("data-open-image-settings")) {
       if(state.user?.role==="admin") {
-        const modal=document.createElement("dialog");
-        modal.className="formdialog composition-dialog";
-        const panel=$("#imagePresetsForm"),holder=document.createComment("Image editor");
-        panel.before(holder);
-        const back=document.createElement("button");back.textContent="Back to model";
-        back.onclick=()=>modal.close();
-        modal.append(back,panel);document.body.append(modal);
-        modal.onclose=()=>{holder.replaceWith(panel);modal.remove()};
-        modal.showModal();TankImageSettings.loadPresets();
+        button.closest("dialog")?.close();
+        switchPage("admin");
+        $("#page-admin [data-panel=image-presets]").click();
       }
     }
     if (button.hasAttribute("data-open-internal-llm")) {
@@ -1823,19 +1781,14 @@ document.addEventListener("click", async (event) => {
     if (button.dataset.deleteAccount) {
       if (confirm("Delete this provider account and all model profiles that use it?")) {
         await api(scopedPath(`/api/v15/provider-accounts/${button.dataset.deleteAccount}`), {method: "DELETE"});
-        await loadPrivateData();await loadModelCatalog();scheduleCloudDiscovery();toast("Provider account deleted");
+        await loadPrivateData(); toast("Provider account deleted");
       }
-    }
-    if(button.dataset.keyModels){
-      $("#deskSearch").value="";$("#deskType").value="";$("#deskKey").value=button.dataset.keyModels;
-      switchPage("models");Desk.render();
     }
     if (button.dataset.modelAccess) await showModelAccess(Number(button.dataset.modelAccess));
     if (button.dataset.modelKeys) {
       const [kind,id] = button.dataset.modelKeys.split(":");
       const items = kind === "router" ? state.modelRouters : state.profiles;
-      const model=Desk.models().find(m=>m.id===items.find(item=>item.id===Number(id))?.public_id);
-      if(model)Desk.links(model);
+      await showModelAccess(null,items.find(item => item.id === Number(id))?.public_id || "");
     }
     if (button.dataset.shareRouter) {
       const id = Number(button.dataset.shareRouter);
@@ -1952,7 +1905,7 @@ $("#loginForm").addEventListener("submit", async (event) => {
     setSignedIn(data.user, data.csrf_token);
     form.reset();
     $("#authDialog").close();
-    switchPage("models", false);
+    switchPage("status", false);
     await loadPrivateData();
     toast("Signed in");
   } catch (exc) { error.textContent = exc.message; }
@@ -1976,9 +1929,7 @@ $("#accountForm").addEventListener("submit", async (event) => {
     if (form.elements.base_url.value.trim()) config.base_url = form.elements.base_url.value.trim(); else delete config.base_url;
     const body = {id: form.elements.id.value || undefined, provider_id: Number(form.elements.provider_id.value), label: form.elements.label.value, config, enabled: form.elements.enabled.checked};
     if (form.elements.secret.value) body.secret = form.elements.secret.value;
-    const saved=await api("/api/v15/provider-accounts", {method: "POST", body: scopedBody(body)}); resetForm(form); await loadPrivateData(false);
-    if(saved.enabled){$("#page-cloud [data-panel=discover]").click();fillConnectionPicker($("#cloudModelConnection"),state.accounts.filter(a=>a.enabled));$("#cloudModelConnection").value=saved.id;scheduleCloudDiscovery(true);}
-    toast("Provider account saved");
+    await api("/api/v15/provider-accounts", {method: "POST", body: scopedBody(body)}); resetForm(form); await loadPrivateData(false); toast("Provider account saved");
   } catch (exc) { error.textContent = exc.message; }
 });
 
@@ -2013,9 +1964,6 @@ $("#modelRouterForm").addEventListener("submit", async (event) => {
     resetForm(form);
     $("#routerModelDialog").close();
     await loadPrivateData(false);
-    await loadModelCatalog();
-    const model=Desk.models().find(m=>m.id===saved.public_id);
-    if(model?.ref&&!issues.length)Desk.links(model);
     toast(issues.length ? "Saved with "+issues.length+" route check issue(s)." : "Saved and checked model bindings",Boolean(issues.length));
   } catch (exc) { error.textContent = exc.message; }
 });
@@ -2049,9 +1997,7 @@ $("#profileForm").addEventListener("submit", async (event) => {
     resetForm(form);$("#cloudProfileDialog").close();
     await loadPrivateData(false);
     await loadModelCatalog().catch(()=>{});
-    const model=Desk.models().find(m=>m.id===body.public_id);
-    if(model?.ref)Desk.links(model,saved.verification?.message);
-    else toast(saved.verification?.message || "Saved model");
+    toast(saved.verification?.message || "Saved model");
   } catch (exc) { error.textContent = exc.message; }
 });
 async function loadProviderFields(form, refresh=false) {
@@ -2158,10 +2104,7 @@ $("#playgroundForm").addEventListener("submit", async (event) => {
   const output = $("#playgroundResult");
   const run = $("button[type=submit]",form);
   if (run.dataset.running) return;
-  const owner=selectedOwnerId(), chosenKey=$("#runKey").value;
-  const current=()=>owner===selectedOwnerId()&&!!state.user;
   run.dataset.running = "1";
-  form.inert=true;$("#adminScope").disabled=true;
   run.disabled = true;
   const runTask=window.TankTasks?.begin("Running Playground request",{page:"playground"});
   runTask?.progress("Preparing inputs");
@@ -2170,8 +2113,8 @@ $("#playgroundForm").addEventListener("submit", async (event) => {
   error.textContent = "";
   try {
     const selectedId = form.elements.profile_id.value;
-    const savedProfileId = selectedId.startsWith("catalog:") || /^(?:router:)?\d+$/.test(selectedId) ? selectedId : "";
-    const isLocalModel = selectedId==="local-decisions" || selectedId === "local-embedding" || selectedId.startsWith("local-audio:");
+    const savedProfileId = /^(?:router:)?\d+$/.test(selectedId) ? selectedId : "";
+    const isLocalModel = selectedId === "local-embedding" || selectedId.startsWith("local-audio:");
     const payload = JSON.parse(form.elements.payload.value || "{}");
     if (!payload || Array.isArray(payload) || typeof payload !== "object") throw new Error("Playground payload must be a JSON object.");
     applyPlaygroundBasics(form, payload);
@@ -2184,17 +2127,11 @@ $("#playgroundForm").addEventListener("submit", async (event) => {
     const file = form.elements.attachment.closest("label").hidden ? null : form.elements.attachment.files[0];
     const field = form.elements.attachment_key.value.trim() ||
       (form.elements.capability.value==="images.generate"?"images":"");
-    if((savedProfileId||isLocalModel)&&!chosenKey)throw Error("Link an eligible API key before testing.");
-    if(!file&&["vision","images.edit","video.edit","audio.translate","audio.transcribe"].includes(payload._playground_capability)&&!payload[field]?.length)throw Error("Attach a source file for this operation.");
     if (file) {
-      if (!field&&payload._playground_capability!=="vision") throw new Error("Select the matching file field in Advanced provider setup.");
+      if (!field) throw new Error("Select the matching file field in Advanced provider setup.");
       const encoded = await fileAsDataUri(file);
       const plural = ["images", "image_input", "input_images", "reference_images", "image_references"].includes(field);
-      if(payload._playground_capability==="vision"){
-        if(!file.type.startsWith("image/"))throw Error("Choose an image file.");
-        const msg=payload.messages.at(-1);
-        msg.content=[{type:"text",text:msg.content},{type:"image_url",image_url:{url:encoded}}];
-      }else payload[field] = plural ? [encoded] : encoded;
+      payload[field] = plural ? [encoded] : encoded;
     }
     let draftRoute = null;
     if (!savedProfileId && !isLocalModel) {
@@ -2215,8 +2152,7 @@ $("#playgroundForm").addEventListener("submit", async (event) => {
       payload._playground_route = draftRoute;
     }
     output.textContent = savedProfileId ? "Running through the selected profile..." : isLocalModel ? "Running the selected built-in local model..." : "Running the learned provider route...";
-    if(!current())return;
-    const endpoint = (savedProfileId || isLocalModel) ? `/api/v15/playground/run?profile_id=${encodeURIComponent(selectedId)}&key_id=${encodeURIComponent(chosenKey)}` : "/api/v15/playground/run";
+    const endpoint = (savedProfileId || isLocalModel) ? `/api/v15/playground/run?profile_id=${encodeURIComponent(selectedId)}` : "/api/v15/playground/run";
     runTask?.progress("Waiting for inference");
     const response = await fetch(scopedPath(endpoint), {
       method: "POST",
@@ -2242,18 +2178,7 @@ $("#playgroundForm").addEventListener("submit", async (event) => {
         media.style.maxWidth = "100%";
       }
     }
-    if(!current())return;
     TankMedia.renderResult(output, {status: response.status, ok: response.ok, result});
-    const reply=result?.choices?.[0]?.message?.content ?? result?.choices?.[0]?.text ?? result?.output_text ??
-      result?.text ?? result?.decision ?? (Array.isArray(result?.output)?result.output.flatMap(o=>o.content||[]).map(x=>x.text).filter(Boolean).join("\n"):"");
-    const answer=document.createElement("div");answer.className="replyText";
-    answer.textContent=response.ok?(Array.isArray(reply)?reply.map(x=>x.text).join("\n"):reply||
-      (result?.data?.[0]?.embedding?"Embedding · "+result.data[0].embedding.length+" dimensions":"Request completed")):
-      result?.error?.message||result?.detail?.error?.message||result?.detail||"HTTP "+response.status;
-    output.prepend(answer);
-    const meta=document.createElement("small");
-    meta.textContent=form.elements.profile_id.selectedOptions[0].textContent+" · "+(chosenKey&&selectedId&&!draftRoute?$("#runKey").selectedOptions[0].textContent:"Provider draft")+" · HTTP "+response.status;
-    output.prepend(meta);if(matchMedia("(max-width: 900px)").matches)output.scrollIntoView({block:"center"});
     if (media) output.prepend(media);
     const requestId = response.headers.get("x-request-id");
     runTask?.attachRequest(requestId);
@@ -2276,22 +2201,21 @@ $("#playgroundForm").addEventListener("submit", async (event) => {
       ai.dataset.logAnalyze = requestId;
       review.append(log,ai);
     }
-    if (!response.ok) throw new Error(result?.error?.message || result?.detail?.error?.message || result?.detail || `HTTP ${response.status}`);
+    if (!response.ok) throw new Error(result?.error?.message || result?.detail || `HTTP ${response.status}`);
     runTask?.complete("Response ready in Playground");
     await TankMedia.acknowledge(response);
-    if (current() && !savedProfileId && !isLocalModel && draftRoute?.provider_account_id && form.elements.save_on_success.checked && playgroundCompleted(response, result)) {
-      await saveSuccessfulPlaygroundDraft(form, draftRoute);await loadModelCatalog();
+    if (!savedProfileId && !isLocalModel && draftRoute && form.elements.save_on_success.checked && playgroundCompleted(response, result)) {
+      await saveSuccessfulPlaygroundDraft(form, draftRoute);
       toast("Completed and saved as a reusable model");
     }
     toast("Playground request completed");
   } catch (exc) {
     runTask?.fail(exc.message || "Inference failed");
-    if(!current())return;
     error.textContent = exc.message;
     if (!output.textContent || output.textContent.startsWith("Running")) output.textContent = exc.message;
   } finally {
-    delete run.dataset.running;form.inert=false;$("#adminScope").disabled=false;
-    if(current())renderPlayground();
+    delete run.dataset.running;
+    run.disabled = false;
   }
 });
 
@@ -2393,12 +2317,6 @@ $("#profileCatalogFilter").addEventListener("input", renderLearnedProfiles);
 $("#profileCatalogCapability").addEventListener("change", renderLearnedProfiles);
 $("#playgroundForm [name=profile_id]").addEventListener("change", (event) => {
   state.playgroundProfileId = event.target.value;
-  const f=event.target.form;
-  if(!event.target.value){
-    f.elements.provider_model.value=f.elements.temporary_key.value="";
-    f.elements.query_controls.value=f.elements.provider_params.value="{}";
-    applyPlaygroundCapabilityDefaults("chat");
-  }
   renderPlayground();
 });
 for (const name of ["provider_slug", "provider_account_id", "temporary_key", "provider_model"]) {
@@ -2406,9 +2324,9 @@ for (const name of ["provider_slug", "provider_account_id", "temporary_key", "pr
 }
 $("#playgroundForm [name=capability]").addEventListener("change", (event) => {
   const capability=event.target.value, form=event.target.form;
-  if (!/^(router|catalog):/.test(state.playgroundProfileId)) {
+  if (!state.playgroundProfileId.startsWith("router:")) {
     const selected=state.profiles.find(profile=>String(profile.id)===state.playgroundProfileId);
-    const sibling=capability==="vision"?selected:selected && state.profiles.find(profile=>profile.enabled && profile.public_id===selected.public_id && profile.capability===capability);
+    const sibling=selected && state.profiles.find(profile=>profile.enabled && profile.public_id===selected.public_id && profile.capability===capability);
     state.playgroundProfileId = sibling ? String(sibling.id) : "";
   }
   applyPlaygroundCapabilityDefaults(capability, true);
@@ -2439,7 +2357,7 @@ window.addEventListener("tank-edit-media", async event => {
     form.elements.attachment.files = transfer.files;
     state.playgroundProfileId = ""; form.elements.profile_id.value = "";
     form.elements.capability.value = "images.edit"; applyPlaygroundCapabilityDefaults("images.edit", false);
-    renderPlayground();
+    form.querySelector("button[type=submit]").disabled = false;
     toast("Original attached. Choose the edit model and prompt; nothing runs until you press Run.");
   } catch (error) { toast(error.message); }
 });
@@ -2951,12 +2869,6 @@ $("#assistantForm").addEventListener("submit", async (event) => {
 });
 $("#adminScope").addEventListener("change", async (event) => {
   state.scopeUserId = Number(event.target.value);
-  state.accounts=[];state.profiles=[];state.modelRouters=[];state.catalog=[];state.learnedRoutes=[];
-  state.playgroundProfileId="";$("#playgroundForm").reset();delete $("#playgroundForm").dataset.loadedSelection;
-  $("#playgroundResult").replaceChildren();$("#playgroundReview").replaceChildren();
-  $("#quickCloud").reset();$("#deskSearch").value="";$("#deskKey").value="";
-  ++catalogDrawSequence;$("#cloudDiscoveredModels").replaceChildren();
-  $("#cloudModelConnection").replaceChildren();$("#playgroundModelCatalog").replaceChildren();
   ++groupEpoch; ++accessVersion;
   groupDialog.close(); modelAccessDialog.close();
   state.keys = [];
@@ -2964,12 +2876,8 @@ $("#adminScope").addEventListener("change", async (event) => {
   resetForm($("#accountForm"));
   resetForm($("#profileForm"));
   clearKeyOutput();
-  state.assistantConversationId=null;state.assistantMessages=[];$("#assistantMessages").replaceChildren();
-  $("#modelRouterForm").reset();$("#modelRouterForm").elements.id.value="";
-  renderPrivate();renderModelHub();
   await loadPrivateData(false);
   await loadModelCatalog();
-  if(state.activePage==="cloud")scheduleCloudDiscovery();
   toast(`Managing ${selectedOwner()?.username || "selected account"}`);
 });
 $("#reloadModules").addEventListener("click", async () => { const data = await api("/api/v15/admin/modules/reload", {method: "POST", body: {}}); toast(`Reloaded ${data.changed.length} module(s)`); });
@@ -3345,10 +3253,6 @@ async function openCloudCatalog(accountId, cachedModels = null, focusModelId = "
       await loadPrivateData(false);
       await loadModelCatalog().catch(()=>{});
       dialog.close();
-      const ids=new Set(routes.map(r=>r.public_id));
-      const added=Desk.models().filter(m=>ids.has(m.id));
-      if(added.length===1)Desk.links(added[0],result.verification?.message);
-      else {$("#deskSearch").value="";$("#deskType").value="";$("#deskKey").value="";switchPage("models");Desk.render();}
       toast(result.verification?.message || "Saved selected models");
     } catch(error) {
       selectionStatus.textContent = error.message;
@@ -3363,7 +3267,7 @@ const globalPanel = $("#globalCatalogPanel");
 globalPanel.addEventListener("toggle", async () => {
   if (!globalPanel.open) return;
   const status = globalPanel.querySelector("[role=status]"), list = globalPanel.querySelector(".catalog-options");
-  const save = globalPanel.querySelector(":scope > button"), search = globalPanel.querySelector("input");
+  const save = globalPanel.querySelector("button"), search = globalPanel.querySelector("input");
   list.replaceChildren(); save.disabled = true; status.textContent = "Loading models and voices…";
   try {
     const catalog = await api("/api/v15/admin/global-catalog");
@@ -3442,13 +3346,6 @@ function scheduleCloudDiscovery(refresh = false) {
         button.title = "Review and add model";
         button.onclick = () => openCloudCatalog(id,models,model.id);
         row.append(button);
-        const caps=(model.capabilities||[model.capability]).filter(c=>PLAYGROUND_DEFAULTS[c]);
-        if(model.vision&&!caps.includes("vision"))caps.push("vision");
-        if(caps.length&&state.user.role!=="viewer"){
-          const build=document.createElement("button");build.type="button";build.textContent="Build with this model";
-          build.onclick=()=>TankCombined.open({source:Object.fromEntries(caps.map(c=>[c,{account:id,model:model.id}]))});
-          row.append(build);
-        }
         return row;
       }));
       status.textContent = filtered.length + " of " + models.length + " models";

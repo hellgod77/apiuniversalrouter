@@ -13,7 +13,7 @@ window.TankCombined = (() => {
   ];
   const local=[
     ["local:decisions:rules","Tank rules · built in","decisions"],
-    ["local:embeddings:minilm","Local MiniLM","embeddings"],
+    ["local:embeddings:minilm","LocalAI BGE","embeddings"],
     ["local:audio:edge-tts","Edge TTS","audio.speech"],["local:audio:pocket-tts","Pocket TTS","audio.speech"],
     ["local:audio:moonshine-tts","Moonshine TTS","audio.speech"],
     ["local:audio:faster-whisper","Faster Whisper","audio.transcribe"],
@@ -47,8 +47,6 @@ window.TankCombined = (() => {
       const label=p.query_controls?.router_component?p.provider_model:p.display_name || p.public_id;
       choices.add(new Option(label+" · "+p.provider_slug+" · "+(cloudCaps[p.capability]||p.capability),"s:"+p.id));
     }
-    for(const m of state.catalog.filter(m=>m.owned_by==="local-whisper"&&(m.installed||m.loaded)&&m.id!=="faster-whisper"))
-      if(capability==="audio.transcribe")choices.add(new Option("Whisper · "+m.id,"s:local:whisper:"+m.id));
     for(const [id,label,cap] of local)if(cap===capability)choices.add(new Option(label,"s:"+id));
     if(initial.profile_id && ![...choices.options].some(option=>option.value==="s:"+initial.profile_id))
       choices.add(new Option("Existing route","s:"+initial.profile_id));
@@ -100,7 +98,7 @@ window.TankCombined = (() => {
     async function load(refresh=false){
       const tick=++revision;
       models.replaceChildren();entries=[];
-      if(!account.value){evidence.textContent="Add a connection above or pick a saved route.";return;}
+      if(!account.value)return;
       evidence.textContent="Loading supported models…";
       try{
         const items=await connectionModels(account.value,false,refresh);
@@ -131,12 +129,10 @@ window.TankCombined = (() => {
         if(!existing)entries.push(row);draw();applyEvidence(row);
       }catch(error){if(tick===revision)evidence.textContent=(existing?"Catalog match only. ":"")+error.message;}
     });
-    account.onchange=()=>{model.value="";inputKey.value="";load();update();};
+    account.onchange=()=>{model.value="";inputKey.value="";load();};
     model.onchange=()=>applyEvidence(entries.find(row=>row.id===model.value));
     fields.append(field("Provider connection",account),field("Find model",filter),field("Provider models",models),button("Refresh list",()=>load(true)),field("Exact model ID",model),keyLabel,visionLabel,lookup,evidence);
     details.append(field("Source",choices),fields,field("Use when",when));
-    if(capability==="vision")details.append("Use an image-capable chat model. Image input selects this route.");
-    if(capability==="images.edit")details.append("Choose a provider with editing support. The image field is detected when the schema identifies a single input.");
     const actions=document.createElement("div");actions.className="formactions";
     const rearrange=delta=>{
       const index=rows.findIndex(([,r])=>r.details===details);
@@ -145,7 +141,6 @@ window.TankCombined = (() => {
       list.replaceChildren(...rows.map(([,r])=>r.details));
     };
     actions.append(button("Add route",()=>{
-      if(rows.filter(([c])=>c===capability).length>=12){status.textContent="Maximum 12 routes per operation.";return;}
       const index=rows.findIndex(([,r])=>r.details===details);
       const row=draftRow(capability);row.details.open=true;
       rows.splice(index+1,0,[capability,row]);details.after(row.details);
@@ -153,7 +148,7 @@ window.TankCombined = (() => {
     }),button("Move up",()=>rearrange(-1)),button("Move down",()=>rearrange(1)),button("Remove route",()=>{
       if(rows.filter(([cap])=>cap===capability).length>1){
         rows=rows.filter(([,r])=>r.details!==details);details.remove();
-      }else{choices.value="";update();details.open=false;chosen.delete(capability);}
+      }else{choices.value="";update();details.open=false;}
       list.dispatchEvent(new Event("change"));
     }));
     details.append(actions);
@@ -172,7 +167,7 @@ window.TankCombined = (() => {
     }
     details.open=Boolean(choices.value);
     update();
-    return {details,account,choices,selected:()=>Boolean(choices.value),descriptor:()=>{
+    return {details,selected:()=>Boolean(choices.value),descriptor:()=>{
       if(!choices.value)return null;
       if(choices.value.startsWith("s:"))return {profile_id:choices.value.slice(2),when:when.value};
       if(!account.value || !model.value.trim())throw Error("Choose a connection and model for "+title+".");
@@ -181,11 +176,10 @@ window.TankCombined = (() => {
         native_capability:visionMode.value,vision:row?.vision};
     }};
   }
-  let rows=[];let chosen;
+  let rows=[];
   function open({id=null,alias="",source={}}={}){
-    form.reset();status.textContent="";if(state.user?.role==="viewer")return;
+    form.reset();status.textContent="";
     const current=state.modelRouters.find(item=>String(item.id)===String(id));
-    if(id&&!current){toast("Refresh Models to select a route in this account.",true);return;}
     form.elements.id.value=current?.id || "";
     form.elements.public_id.value=current?.public_id || alias;
     form.elements.image_attachment_route.value=current?.policy?.image_attachment_route || "inherit";
@@ -202,69 +196,10 @@ window.TankCombined = (() => {
     const updateImageOptions=()=>{
       $("#combinedImageOptions").hidden=!rows.some(([cap,row])=>cap.startsWith("images.") && row.selected());
     };
-    $("#buildOwner").textContent=selectedOwner()?.username+" / Model setup";
-    const picker=$("#opChoices");
-    chosen=new Set(rows.filter(([,r])=>r.selected()).map(([cap])=>cap));
-    function refresh(){
-      updateImageOptions();
-      picker.replaceChildren();
-      for(const [cap,label] of endpoints){
-        const group=rows.filter(([key])=>key===cap).map(([,r])=>r);
-        const count=group.filter(r=>r.selected()).length;
-        const b=button((count?"✓ ":"＋ ")+label,()=>{
-          const r=group[0];chosen.add(cap);
-          r.details.hidden=false;r.details.open=true;
-          if(!r.selected()&&state.accounts.some(a=>a.enabled)){
-            r.choices.value="provider";r.choices.onchange();
-          }
-          refresh();r.choices.focus();r.details.scrollIntoView({block:"nearest"});
-        });
-        b.classList.toggle("picked",count>0);picker.append(b);
-        for(const r of group)r.details.hidden=!chosen.has(cap)&&!r.selected();
-      }
-      const ops=rows.filter(([,r])=>r.selected()).map(([cap])=>cap);
-      $("[data-routing-help]",form).dataset.routingHelp="building a combined model for "+(ops.join(", ")||"a new workflow")+
-        " with "+state.accounts.filter(a=>a.enabled).length+" enabled connections. Suggest the next steps and input triggers.";
-    }
-    list.onchange=refresh;
-    const presets=$("#routePresets");
-    presets.replaceChildren();
-    for(const [title,caps] of [["Chat + vision",["chat","vision"]],["Generate + edit",["images.generate","images.edit"]],["Speech + transcription",["audio.speech","audio.transcribe"]]]){
-      presets.append(button(title,()=>{
-        const group=rows.filter(([c])=>caps.includes(c));
-        for(const [cap,r] of group){chosen.add(cap);r.details.open=true;}
-        refresh();group[0][1].choices.focus();
-      }));
-    }
-    refresh();
-    const connection=$("#connectionDialog"), add=$("#inlineConnection"), f=add.elements;
-    $("#newConnection").onclick=()=>{
-      add.reset();$("[role=status]",add).textContent="";
-      f.provider.replaceChildren(...state.providers.filter(p=>p.enabled).map(p=>new Option(p.display_name,p.id)));
-      const generic=state.providers.find(p=>p.slug==="cloud"&&p.enabled);
-      if(generic)f.provider.value=generic.id;
-      f.provider.onchange=()=>{f.url.required=!!generic&&Number(f.provider.value)===generic.id};
-      f.provider.onchange();connection.showModal();
-    };
-    connection.onclose=()=>add.reset();
-    add.onsubmit=async e=>{
-      e.preventDefault();const submit=$("button",add);submit.disabled=true;
-      try{
-        const acc=await api("/api/v15/provider-accounts",{method:"POST",body:scopedBody({provider_id:Number(f.provider.value),label:f.label.value.trim(),
-          secret:f.secret.value,config:f.url.value?{base_url:f.url.value.trim()}:{},enabled:true})});
-        f.secret.value="";await loadPrivateData(false);
-        for(const [,r] of rows){
-          const a=r.account;
-          a.add(new Option(acc.label||state.accounts.find(x=>x.id===acc.id)?.label||"New connection",acc.id));
-          if(!a.value&&r.choices.value==="provider"){a.value=acc.id;a.onchange();}
-        }
-        connection.close();refresh();status.textContent="Connection saved. Choose it in any provider route.";
-      }catch(err){$("[role=status]",add).textContent=err.message;}
-      finally{submit.disabled=false;}
-    };
-    dialog.scrollTop=0;
+    list.onchange=updateImageOptions;
+    updateImageOptions();
     dialog.querySelector("h2").textContent=current?"Edit model endpoints":"Build a combined model";
-    if(!dialog.open)dialog.showModal();dialog.scrollTop=0;
+    if(!dialog.open)dialog.showModal();
   }
   dialog.querySelector("[data-close-composition]").onclick=()=>dialog.close();
   form.onsubmit=async event=>{
@@ -273,20 +208,27 @@ window.TankCombined = (() => {
     try{
       const sources={};
       for(const [cap,row] of rows){const source=row.descriptor();if(source)(sources[cap]??=[]).push(source);}
-      if(!Object.keys(sources).length)throw Error("Select an operation and its source above.");
       const result=await api("/api/v15/combined-models",{method:"POST",taskLabel:"Save combined model",
         body:scopedBody({id:form.elements.id.value || undefined,public_id:form.elements.public_id.value.trim(),sources,ai_routing_enabled:form.elements.ai_routing_enabled.checked,
           image_attachment_route:form.elements.image_attachment_route.value,
           image_output_profile:form.elements.image_output_profile.value})});
-      form.elements.id.value=result.id;
       await loadPrivateData(false);await loadModelCatalog();
       status.textContent=(result.verification||[]).map(x=>x.message).join(" ") || "Saved. Local bindings checked. No inference run.";
-      const saved=Desk.models().find(m=>m.tree?.id===result.id);
-      if(!saved)throw Error("Saved. Refresh Models to view the new route.");
+      form.elements.id.value=result.id;
+      if(result.verification?.some(x=>x.status!=="verified"))return;
       dialog.close();
-      Desk.links(saved,"Saved · "+status.textContent);
-    }catch(error){status.textContent=error.message;status.scrollIntoView({block:"nearest"});}
+      toast((result.verification || []).some(row=>row.status!=="verified")?
+        "Model saved. Some provider capabilities still need an inference test.":"Model saved with its selected endpoints.");
+    }catch(error){status.textContent=error.message;}
     finally{save.disabled=false;}
+  };
+  dialog.querySelector("[data-combined-test]").onclick=()=>{
+    const wanted=form.elements.public_id.value.trim();
+    dialog.close();switchPage("playground");
+    const models=document.querySelector("#playgroundForm [name=profile_id]");
+    const found=[...models.options].find(o=>wanted&&o.textContent.includes(wanted));
+    if(found){models.value=found.value;models.dispatchEvent(new Event("change"))}
+    else toast("Choose the saved model or route and review the inputs before testing.");
   };
   return {open};
 })();

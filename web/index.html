@@ -5,11 +5,11 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <meta id="themeColor" name="theme-color" content="#ffffff">
-  <title>4My Model Router 15.6.3-r5.20.26 · Cloud model router</title>
+  <title>4My Model Router 17.0.0-beta.3 · Cloud model router</title>
   <script>window.TANK_PUBLIC_BASE=__TANK_PUBLIC_BASE__;</script>
   <script src="/assets/v15/mount-path.js"></script>
-<link rel="stylesheet" href="/assets/v15/styles.css?build=15.6.3-r5.20.26">
-<link rel="stylesheet" href="/assets/v15/control-room.css?build=15.6.3-r5.20.26">
+<link rel="stylesheet" href="/assets/v15/styles.css?build=17.0.0-beta.3">
+<link rel="stylesheet" href="/assets/v15/control-room.css?build=17.0.0-beta.3">
 </head>
 <body>
   <div class="sticky-shell">
@@ -17,7 +17,7 @@
     <button id="sidebarToggle" class="secondary iconbutton" type="button" aria-label="Open navigation" aria-controls="primaryTabs" aria-expanded="false" title="Open navigation">☰</button>
     <a class="brand" href="https://4my.io" target="_blank" rel="noopener">
       <span class="brandmark">4MY</span>
-      <span><strong>4My Model Router</strong><small title="Build tag: 15.6.3-r5.20.26">15.6.3-r5.20.26</small></span>
+      <span><strong>4My Model Router</strong><small title="Build tag: 17.0.0-beta.3">17.0.0-beta.3</small></span>
     </a>
     <div class="headstatus">
       <span id="liveDot" class="statusdot"></span>
@@ -36,20 +36,20 @@
   </header>
   <div id="adminScopeBar" class="scopebar" hidden>
     <label>Manage account<select id="adminScope"></select></label>
-    <span>Models, connections, keys and model tests use this account.</span>
+    <span>Workspace and log data below belong to the selected account.</span>
   </div>
   </div>
 
   <aside id="sidebar" class="sidebar" aria-label="Application navigation">
   <nav id="primaryTabs" class="primarynav" aria-label="Main sections">
-    <button class="privateonly" data-page="models" type="button" hidden>Models</button>
-    <button class="authfeature" data-page="cloud" data-auth-required="true" type="button">Providers &amp; routes</button>
-    <button class="privateonly" data-page="playground" type="button" hidden>Playground</button>
-    <button class="privateonly" data-page="workspace" type="button" hidden>Workspace &amp; keys</button>
-    <button class="authfeature" data-page="local-inference" data-auth-required="true" type="button">Local inference</button>
-    <button class="privateonly" data-page="logs" type="button" hidden>Logs</button>
-    <button data-page="endpoints" type="button">Endpoints</button>
     <button class="active" data-page="status" type="button">Status</button>
+    <button data-page="endpoints" type="button">Endpoints</button>
+    <button class="privateonly" data-page="models" type="button" hidden>Models</button>
+    <button class="authfeature" data-page="local-inference" data-auth-required="true" type="button">Local inference</button>
+    <button class="authfeature" data-page="cloud" data-auth-required="true" type="button">Cloud routing</button>
+    <button class="privateonly" data-page="playground" type="button" hidden>Playground</button>
+    <button class="privateonly" data-page="workspace" type="button" hidden>Workspace</button>
+    <button class="privateonly" data-page="logs" type="button" hidden>Logs</button>
     <button class="adminonly" data-page="admin" type="button" hidden>Admin</button>
   </nav>
     <div class="sidebar-account">
@@ -90,24 +90,14 @@
     </section>
 
     <section id="page-models" class="pagepanel consolepage" data-page-panel="models" hidden>
-      <div class="deskHead"><div><p class="eyebrow" id="deskOwner"></p><h1>Models</h1></div>
-        <div class="formactions"><button class="secondary" data-open-work-panel="discover">Browse providers</button><button data-open-composition>＋ Create model</button></div></div>
-      <div class="flowbar">
-        <button data-open-work-panel="accounts"><b>01</b> Connections <span id="nConn"></span></button>
-        <button data-open-composition><b>02</b> Build routes <span id="nRoutes"></span></button>
-        <button data-open-work-panel="keys"><b>03</b> API keys <span id="nKeys"></span></button>
-        <button data-page="playground"><b>04</b> Playground ↗</button>
-      </div>
-      <div class="deskFilters"><input type="search" id="deskSearch" aria-label="Search models" placeholder="Find a model, provider or route…">
-      <select id="deskType" aria-label="Filter by operation"></select><select id="deskKey" aria-label="Filter by API key"></select>
-      <button id="refreshModelHub" class="secondary">Refresh</button></div>
-      <div class="deskHead"><small id="deskCount" role="status"></small><button class="secondary" data-route-checks>Check routes</button></div>
-      <div id="modelHubCatalog"></div>
+      <div class="pageheading"><div><p class="eyebrow">Catalog</p><h1>Models</h1><p class="formhint">Give clients one Tank model ID. The router maps it to the selected local engine or cloud provider and keeps provider credentials on this server.</p></div></div>
+      <div class="formactions model-hub-actions"><button type="button" data-open-composition>Build combined model</button><button type="button" data-add-upstream-model>Add provider models</button><button data-open-work-panel="router-models" data-focus-pair="1" type="button">Combine generate + edit</button><button data-page="playground" type="button">Test a model</button><button type="button" data-route-checks data-auth-required="true" class="secondary">Check saved routes</button><button data-open-work-panel="profiles" type="button">Configure routes</button><button data-open-work-panel="accounts" class="secondary" type="button">Provider accounts</button></div>
       <details id="globalCatalogPanel" hidden><summary>Global discovery settings</summary>
       <p>Choose which saved models and voices appear on /v1 and /api/v1.</p>
       <div class="formactions"><button type="button" data-add-upstream-model>Add provider models</button><button type="button" class="secondary" data-open-work-panel="profiles">Manage saved models</button></div>
       <input type="search" aria-label="Find a model or voice" placeholder="Find a model or voice">
       <div class="catalog-options"></div><button type="button">Save global list</button><p role="status"></p></details>
+      <section class="profiledata"><div class="subsectionhead"><div><h2>Models in this account</h2><small>Local engines and saved cloud models.</small></div><button id="refreshModelHub" class="secondary" type="button">Refresh models</button></div><div id="modelHubCatalog" class="listtable"></div></section>
     </section>
     <section id="page-local-inference" class="pagepanel consolepage" data-page-panel="local-inference" hidden>
       <div class="pageheading">
@@ -117,6 +107,10 @@
           <button type="button" data-page="playground" data-studio="speech">Test audio</button>
         </div>
       </div>
+      <section class="profiledata adminonly" id="betaModules"><h2>LocalAI runtime</h2>
+<p data-beta-status role="status">Checking runtime…</p><div class="formactions" data-runtime></div>
+<div data-modules></div><h3>LocalAI gallery</h3><label>Find a language model<input type="search" data-gallery-query></label><button type="button" data-gallery-search>Search</button><div data-gallery></div>
+<p>After installation, grant access under Workspace → API keys → Model access.</p></section>
       <nav class="secondarynav" aria-label="Local inference sections">
         <button type="button" class="active" data-panel="engines">Installed</button>
         <button type="button" class="adminonly" hidden data-panel="available">Available to install</button>
@@ -181,26 +175,26 @@
 
     <section id="page-cloud" class="pagepanel consolepage" data-page-panel="cloud" hidden>
       <div class="pageheading">
-        <div><h1>Providers &amp; routes</h1></div>
+        <div><h1>Cloud routing</h1></div>
         <nav class="secondarynav" aria-label="Cloud routing sections">
-          <button data-panel="accounts" type="button">Connections</button>
           <button class="active" data-panel="discover" type="button">Discover models</button>
           <button data-panel="profiles" type="button">Saved models</button>
           <button data-panel="router-models" type="button">Combined models</button>
           <button data-panel="learned" type="button">Learned routes</button>
+          <button data-panel="accounts" type="button">Connections</button>
           <button data-panel="llm" class="adminonly" type="button" hidden>Internal LLM</button>
         </nav>
       </div>
       <div class="workcontent">
         <section id="panel-accounts" class="workpanel" data-work-panel="accounts">
-          <details><summary>Quick connect · OpenAI-compatible service</summary><form id="quickCloud" class="editorform">
+          <form id="quickCloud" class="editorform">
               <h3>Connect an OpenAI-compatible endpoint</h3>
               <select name="provider" hidden aria-label="OpenAI-compatible cloud"></select>
               <label>Connection name<input name="label" required placeholder="My upstream"></label>
               <label>API base URL<input type="url" name="host" required placeholder="https://host.example/v1"></label>
               <label>Upstream key<input type="password" autocomplete="off" name="secret"></label>
               <button>Connect and discover models</button><p role="status"></p>
-            </form></details>
+            </form>
           <div class="sectionhead"><div><p class="eyebrow">One generic connection works across endpoints</p><h2>Saved connections</h2><small>Manage saved endpoints and credentials. Add custom provider adapters in Admin → Providers.</small></div></div>
           <div class="editorlayout">
             <form id="accountForm" class="editorform">
@@ -356,7 +350,7 @@
               <div class="dialoghead"><h2>Combined media model</h2><button type="button" data-close-pair>Close</button></div>
             <form id="pairedMedia" class="editorform">
               <h3>Combine generate + edit</h3><p>Give both routes one client model name. Generation uses the first route and editing uses the second.</p>
-              <label>Client model ID<input name="alias" required placeholder="studio-image"></label>
+              <label>Client model name<input name="alias" required placeholder="studio-image"></label>
               <label>Media type<select name="kind"><option>Image</option><option>Video</option></select></label>
               <label>Generate using<select name="generate" required></select></label>
               <label>Edit using<select name="edit" required></select></label>
@@ -373,7 +367,7 @@
                   <div class="dialoghead"><h2>Router model</h2><button type="button" data-close-router-model>Close</button></div>
                 <form id="modelRouterForm" class="editorform">
                   <input name="id" type="hidden">
-                  <label>Client model ID<input name="public_id" required placeholder="my-assistant"></label>
+                  <label>Client model name<input name="public_id" required placeholder="my-assistant"></label>
                   <label>Display name<input name="display_name" placeholder="My assistant"></label>
                   <label class="checkline"><input name="ai_routing_enabled" type="checkbox"> Let the internal AI choose among multiple saved routes</label>
                   <label>AI interception<select name="ai_intercept_mode"><option value="none">Off (default)</option><option value="request">Request only</option><option value="response">Response only</option><option value="both">Both directions</option></select></label>
@@ -700,7 +694,6 @@
       <div class="editorlayout wideform" data-studio-panel="models">
         <form id="playgroundForm" class="editorform">
           <div class="playground-basics">
-          <div class="wide deskHead"><b id="testOwner"></b><button type="button" class="secondary" data-open-composition>＋ Create model</button></div>
           <label>Model<select name="profile_id"><option value="">Build a new model</option></select></label>
           <label>Operation<select name="capability">
             <option value="images.generate">Image generation</option>
@@ -714,22 +707,16 @@
             <option value="completions">Legacy completions</option>
             <option value="embeddings">Embeddings</option>
             <option value="decisions">Decisions</option>
-          <option value="vision">Vision · chat with image</option></select></label>
-          <label class="wide" id="runKeyLabel">Run with API key<select id="runKey"></select></label>
-          <div class="wide" id="testPath"></div>
-          <label class="wide" hidden>Voice<input name="speech_voice" placeholder="Voice ID"></label>
-          <label hidden>Temperature<input type="number" name="chat_temp" min="0" max="2" step="0.01" placeholder="Provider default"></label>
-          <label hidden>Max output tokens<input type="number" name="chat_limit" min="1" placeholder="Provider default"></label>
-
+          </select></label>
           <p id="playgroundRouteHint" class="formhint wide">Choose any successful route. The router fills its working model, capability, image field, and known parameters automatically.</p>
           <label class="wide"><span id="playgroundTextLabel">Prompt</span><textarea name="playground_text" rows="5" placeholder="Describe what you want to make"></textarea></label>
           <label>Target size (optional)<input name="playground_size" placeholder="Example: 1024x1024 or 2k"></label>
           <label>How should it return?<select name="playground_response_format"><option value="">Use the model default</option><option value="b64_json">Base64 in the response</option><option value="url">Provider URL</option><option value="png">PNG</option><option value="webp">WebP</option><option value="jpeg">JPEG</option><option value="mp3">MP3 audio</option><option value="wav">WAV audio</option></select></label>
           <label>How many versions?<select name="playground_count"><option value="">Model default</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option></select></label>
           <label>Source file for edits, transcription, or video<input name="attachment" type="file"></label>
-          <label class="toggle wide"><input name="save_on_success" type="checkbox"><span></span> Save this new model once it returns a completed result</label>
+          <label class="toggle wide"><input name="save_on_success" type="checkbox" checked><span></span> Save this new model once it returns a completed result</label>
           </div>
-          <details class="advancedbuilder"><summary>Provider setup &amp; extra fields</summary><p class="formhint">Use this only to add a new model or override a model-specific setting. Query parameters still override saved defaults.</p>
+          <details class="advancedbuilder"><summary>Advanced provider setup</summary><p class="formhint">Use this only to add a new model or override a model-specific setting. Query parameters still override saved defaults.</p>
           <label>Provider<select name="provider_slug"></select></label>
           <label>Saved API-key account<select name="provider_account_id"></select></label>
           <label>Request-only provider key<input name="temporary_key" type="password" autocomplete="off" placeholder="Only needed without a saved account"></label>
@@ -941,15 +928,13 @@
   <datalist id="imageKeyOptions"></datalist>
   <datalist id="queryControlOptions"></datalist>
   <div id="toast" role="status" aria-live="polite"></div>
-<link rel="stylesheet" href="/assets/v15/delivery.css?build=15.6.3-r5.20.26"><script src="/assets/v15/media-viewer.js?build=15.6.3-r5.20.26" defer></script><script src="/assets/v15/image-settings.js?build=15.6.3-r5.20.26" defer></script><script src="/assets/v15/model-routing-rules.js?build=15.6.3-r5.20.26" defer></script><script src="/assets/v15/operational-settings.js?build=15.6.3-r5.20.26" defer></script><script src="/assets/v15/activity-tasks.js?build=15.6.3-r5.20.26" defer></script><link rel="stylesheet" href="/assets/v15/local-audio.css?build=15.6.3-r5.20.26"><script src="/assets/v15/studio.js?build=15.6.3-r5.20.26" defer></script><script src="/assets/v15/local-audio.js?build=15.6.3-r5.20.26" defer></script><script src="/assets/v15/field-editor.js?build=15.6.3-r5.20.26" defer></script><script src="/assets/v15/app.js?build=15.6.3-r5.20.26" defer></script>
-<script src="/assets/v15/maintenance-ui.js?build=15.6.3-r5.20.26" defer></script><script src="/assets/v15/repair-sessions.js?build=15.6.3-r5.20.26" defer></script><dialog id="compositionDialog" class="formdialog composition-dialog" aria-labelledby="compositionHeading">
+<link rel="stylesheet" href="/assets/v15/delivery.css?build=17.0.0-beta.3"><script src="/assets/v15/media-viewer.js?build=17.0.0-beta.3" defer></script><script src="/assets/v15/image-settings.js?build=17.0.0-beta.3" defer></script><script src="/assets/v15/model-routing-rules.js?build=17.0.0-beta.3" defer></script><script src="/assets/v15/operational-settings.js?build=17.0.0-beta.3" defer></script><script src="/assets/v15/activity-tasks.js?build=17.0.0-beta.3" defer></script><link rel="stylesheet" href="/assets/v15/local-audio.css?build=17.0.0-beta.3"><script src="/assets/v15/studio.js?build=17.0.0-beta.3" defer></script><script src="/assets/v15/local-audio.js?build=17.0.0-beta.3" defer></script><script src="/assets/v15/field-editor.js?build=17.0.0-beta.3" defer></script><script src="/assets/v15/app.js?build=17.0.0-beta.3" defer></script>
+<script src="/assets/v15/maintenance-ui.js?build=17.0.0-beta.3" defer></script><script src="/assets/v15/repair-sessions.js?build=17.0.0-beta.3" defer></script><dialog id="compositionDialog" class="formdialog composition-dialog" aria-labelledby="compositionHeading">
   <div class="dialoghead"><h2 id="compositionHeading">Build a combined model</h2><button type="button" data-close-composition>Close</button></div>
   <form class="editorform">
     <input type="hidden" name="id">
-    <label>Client model ID<input name="public_id" minlength="2" maxlength="160" required placeholder="studio-image"></label>
-    <div class="deskHead"><b id="buildOwner"></b><button type="button" id="newConnection" class="secondary">＋ Add connection</button></div>
-    <p class="formhint">Pick an operation, then choose a saved route, local engine or provider model. Add another operation to use a different provider under the same ID.</p>
-    <div><small>Common combinations</small><div id="routePresets" class="formactions"></div></div><div id="opChoices"></div><div id="compositionRows"></div>
+    <label>Client model name<input name="public_id" minlength="2" maxlength="160" required placeholder="studio-image"></label>
+    <p class="formhint">Choose a model for each endpoint you use. Each endpoint can use a different connection.</p>
     <fieldset id="combinedImageOptions">
       <legend>Image routing and output</legend>
       <label>When a generation request contains an image
@@ -966,31 +951,13 @@
     </fieldset>
     <label class="checkline"><input type="checkbox" name="ai_routing_enabled"> Let Router AI choose between matching routes</label>
     <small>First matching route wins unless a routing rule or AI chooses another. Save checks configuration without generating. Test paid requests separately in Playground.</small>
-    <div class="formactions"><button type="submit">Save &amp; choose API keys</button><button type="button" class="secondary" data-routing-help="choosing sources for this combined model">Ask Router AI</button></div>
+    <div id="compositionRows"></div>
+    <div class="formactions"><button type="submit">Save &amp; verify</button><button type="button" data-combined-test>Open Playground</button><button type="button" class="secondary" data-routing-help="choosing sources for this combined model">Ask Router AI</button></div>
     <p role="status"></p>
   </form>
 </dialog>
-<script src="/assets/v15/combined-models.js?build=15.6.3-r5.20.26" defer></script>
-<dialog id="linkDialog" class="formdialog"><div class="deskHead"><h2>Model access</h2><button class="secondary" onclick="this.closest('dialog').close()">Close</button></div>
-  <p id="linkContext"></p><div id="clientSetup" class="formactions"></div><p id="linkNote" role="status"></p><div id="linkList"></div>
-  <details id="createClient"><summary>Create a new API key</summary><form id="inlineKey">
-    <label>Key name<input required name="label" maxlength="80"></label>
-    <label>Expires in days (−1 for never)<input required name="days" type="number" min="-1" max="3650"></label>
-    <label>Confirm your password<input required type="password" name="password" autocomplete="current-password"></label>
-    <small>Creates a full-access key with no model grants. Use Link in the key list to grant access.</small>
-    <button>Create full-access key</button></form><output id="inlineSecret"></output></details>
-  <p id="linkStatus" role="status"></p><div class="formactions"><button id="linkedTest">Open Playground</button><button class="secondary" id="manageAccess">Groups &amp; permissions</button></div>
-</dialog>
-<dialog class="formdialog" id="connectionDialog"><div class="deskHead"><h2>New connection</h2><button class="secondary" onclick="this.closest('dialog').close()">Cancel</button></div>
-<form id="inlineConnection"><label>Provider<select name="provider" required></select></label>
-<label>Connection name<input required name="label" placeholder="Studio account"></label>
-<label>API base URL<input name="url" type="url" placeholder="https://example.com/v1"></label>
-<label>Provider key<input name="secret" type="password" autocomplete="off"></label>
-<small>Stored on the selected account. Use a different connection for each provider credential.</small>
-<button>Save connection</button><p role="status"></p></form></dialog>
-<link rel="stylesheet" href="/assets/v15/desk.css?build=15.6.3-r5.20.26">
-<script src="/assets/v15/desk.js?build=15.6.3-r5.20.26" defer></script>
-</body>
+<script src="/assets/v15/combined-models.js?build=17.0.0-beta.3" defer></script>
+<script src="/assets/v15/localai-beta.js?build=17.0.0-beta.3" defer></script></body>
 </html>
 
 <dialog id="managedProcesses"><div class="dialoghead"><h2>Managed engines</h2><button type="button" onclick="this.closest('dialog').close()">Close</button></div><p>Only Tank-managed engines can be stopped here.</p><div id="managedProcessRows"></div></dialog>

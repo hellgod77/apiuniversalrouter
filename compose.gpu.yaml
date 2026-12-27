@@ -1,0 +1,10 @@
+# Optional NVIDIA device exposure; use with either portainer compose file.
+services:
+  router:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

@@ -1,0 +1,7 @@
+#!/bin/sh
+# This static image deliberately has no native host systemd access.
+case "${1:-}" in
+  is-active) printf '%s\n' inactive; exit 3 ;;
+  is-enabled) printf '%s\n' disabled; exit 1 ;;
+  *) printf '%s\n' 'Host systemd-managed services are unavailable in this container. Use native install for managed LocalAI or configure a separate compatible endpoint.' >&2; exit 1 ;;
+esac

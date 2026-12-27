@@ -1,9 +1,3 @@
-# 4My Model Router | Docker test 15.6.3-r5.20.26
-
-[Portainer import, private Git builds and startup files](RELEASE-15.6.3-r5.20.26.md)
-
-For a local test with Docker Compose v2.24+, copy `.env.example` to `.env` and set `TANK_ADMIN_PASSWORD`. Run `docker compose up --build -d --wait` or double-click `Start-Router.cmd` on Windows. Open http://127.0.0.1:18766 and log in as admin. Keep the data volume for future starts.
-
 4My Model Router | Linux releases
 
 15 is the current production line. 17 is a separate LocalAI beta. Use a different server for testing the beta. Never point both services at the same data or runtime directories.
@@ -22,7 +16,7 @@ Copy this directory unchanged including objects, v15 and v17. IIS must return .s
 The bootstrap is trusted on first download. Verify it separately when moving hosts. Thereafter the installed public key authenticates signed inventories. Never place the signing key or any API credentials on the mirror.
 
 
-# 4My Model Router · 15.6.3-r5.20.26
+# 4My Model Router · 17.0.0-beta.3
 
 ## Model access for API keys
 

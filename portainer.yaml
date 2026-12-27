@@ -1,18 +1,18 @@
-# Docker Standalone. Import the tagged image on this endpoint first.
 services:
   router:
-    image: 4my-model-router:15.6.3-r5.20.26
+    image: 4my-model-router:17.0.0-beta.3
     pull_policy: never
     init: true
     restart: unless-stopped
     stop_grace_period: 35s
     env_file:
-      - stack.env
+      - path: stack.env
+        required: false
     environment:
-      PORT: "${PORT:-8766}"
-      ROUTER_REQUIRE_ADMIN: "1"
+      PORT: "${PORT:-8767}"
+      ROUTER_REQUIRE_ADMIN: "${ROUTER_REQUIRE_ADMIN:-0}"
     ports:
-      - "${ROUTER_BIND_IP:-0.0.0.0}:${ROUTER_HOST_PORT:-18766}:${PORT:-8766}"
+      - "${ROUTER_BIND_PREFIX:-}${ROUTER_HOST_PORT:-18767}:${PORT:-8767}"
     volumes:
       - router-data:/data
       - ${ROUTER_STARTUP_DIR:-router-startup}:/startup:ro

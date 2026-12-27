@@ -77,7 +77,7 @@ def prepare():
     db = Path(os.environ["TANK_CONTROL_DB"])
     if db.is_file() and db.stat().st_size and not os.environ.get("TANK_ENCRYPTION_KEY") and not Path(os.environ["TANK_ENCRYPTION_KEY_FILE"]).is_file():
         raise SystemExit("Existing control database lacks its encryption key. Restore the matching key before starting.")
-    if os.environ.get("ROUTER_REQUIRE_ADMIN")=="1" and not password:
+    if os.environ.get("ROUTER_REQUIRE_ADMIN", "0")=="1" and not password:
         import sqlite3
         found=False
         if db.is_file():

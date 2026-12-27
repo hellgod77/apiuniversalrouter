@@ -1,6 +1,9 @@
-# 15.6.3-r5.20.24
+# 17.0.0-beta.3
 
 This revision refreshes installed Whisper models on startup, identifies the signed updater on HTTPS mirrors, and keeps managed dependencies available across updates.
+
+
+LocalAI runs on private loopback. Start a separate service on 8767. Local inference → LocalAI manages the runtime and gallery. Key access is explicit. Edge retains its Microsoft adapter. Cloud providers remain direct. No production database is included. Test on a separate host before migration.
 
 In Models select multiple upstream cards, choose Combine selected, give the client one name, and add, reorder or remove routes by endpoint. Choose the input trigger for each. First match wins unless an explicit routing rule or the optional AI selector chooses within that group. No automatic second paid generation. Use Refresh list or Look up model for live metadata. Save verifies discovery. Use Playground separately for inference. Assign the new alias in Workspace → API keys → Model access.
 

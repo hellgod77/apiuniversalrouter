@@ -1,8 +1,8 @@
 {
-  "release": "15.6.3-r5.20.26",
-  "core_version": "15.6.3-r5.20.26",
-  "dashboard_version": "15.6.3-r5.20.26",
-  "build_state": "15.6.3-r5.20.26",
+  "release": "17.0.0-beta.3",
+  "core_version": "17.0.0-beta.3",
+  "dashboard_version": "17.0.0-beta.3",
+  "build_state": "17.0.0-beta.3",
   "upgrade_guide": "AUDIO-CLIENT-GUIDE.md",
-  "release_notes": "RELEASE-15.6.3-r5.20.26.md"
+  "release_notes": "RELEASE-17.0.0-beta.3.md"
 }

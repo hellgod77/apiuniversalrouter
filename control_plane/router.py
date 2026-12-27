@@ -276,6 +276,11 @@ class ModelRouter:
     def shared_local_models(self):
         audio = getattr(self, "local_audio", None)
         rows = audio.model_list() if audio else []
+        native=getattr(self,"native_localai",None)
+        if native:
+            for module in native.module_list():
+                if module["capability"]=="chat" and module.get("enabled") and module.get("healthy"):
+                    rows.append({"id":module["model"],"object":"model","created":0,"owned_by":"LocalAI","capability":"chat","ready":True})
         from local_decisions import MODEL_ID as decisions_id
         rows.append({"id":decisions_id, "object":"model", "capability":"decisions",
                      "owned_by":"4my-local", "created":0, "ready":True, "installed":True})
@@ -505,6 +510,16 @@ class ModelRouter:
             request.state.tank_image_effective_capability = capability
             request.state.tank_image_attachment_route = attachment_route
         if not tree:
+            native=getattr(self,"native_localai",None)
+            if native and capability in ("chat","responses","completions"):
+                module=next((m for m in native.module_list() if m.get("enabled") and m.get("healthy") and m["capability"]=="chat" and m["model"]==model_id),None)
+                if module:
+                    from text_routes import for_requested_api
+                    return RouterContext(user=user,database=self.database,profile=for_requested_api({
+                        "id":"native:"+module["id"],"provider_slug":"localai","driver":"openai_compatible",
+                        "base_url":"http://127.0.0.1:"+str(native.config["port"])+"/v1","provider_secret":native.config["key"],
+                        "public_id":model_id,"provider_model":model_id,"capability":"chat","query_controls":{},
+                        "provider_params":{}},capability))
             return self.resolve(request, model_id, capability)
 
         selected_capability = "vision" if has_vision and "vision" in bindings else capability

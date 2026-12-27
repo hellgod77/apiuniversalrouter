@@ -25,7 +25,7 @@ except Exception:
     psutil = None
 
 
-DASHBOARD_VERSION = "15.6.3-r5.20.26"
+DASHBOARD_VERSION = "17.0.0-beta.3"
 REQUEST_FAILURE_OBSERVER = None
 
 
@@ -1942,7 +1942,7 @@ details{{margin-top:8px}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;color:
 <header><div class="wrap"><h1>4MY Technologies Media Proxy</h1>
 <p>OpenAI-compatible image and audio routing across Replicate, WaveSpeed, Venice, and Hugging Face, with schema-aware provider translation and response normalization.</p>
 <p><a href="https://4my.io">4my.io</a></p>
-<div class="version"><span>4My Model Router <b>15.6.3-r5.20.26 · Cloud model router</b></span><span id="liveStatus">Telemetry loading</span><span>OpenAI envelope</span><span>IPv4 + IPv6</span></div></div></header>
+<div class="version"><span>4My Model Router <b>17.0.0-beta.3 · Cloud model router</b></span><span id="liveStatus">Telemetry loading</span><span>OpenAI envelope</span><span>IPv4 + IPv6</span></div></div></header>
 <main class="wrap">
 <div class="metrics">
 <div class="metric"><p>Completed</p><div class="value" id="complete">0</div></div>

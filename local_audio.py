@@ -130,6 +130,12 @@ class LocalAudio:
             item["enabled"] = enabled
             item["ready"] = bool(enabled and item.get("ready"))
             item["status"] = "disabled" if not enabled else ("installed" if item["installed"] else "not installed")
+        native=getattr(self,"native_localai",None)
+        if native:
+            from control_plane.localai_manager import ALIASES
+            for row in rows:
+                info=native.modules.get(ALIASES.get(row["id"]),{})
+                row.update(installed=info.get("status") in ("installed","ready"),ready=bool(info.get("healthy")),enabled=bool(info.get("enabled")),status=info.get("status","not installed"))
         return rows
 
     def public(self, uid):
@@ -291,6 +297,11 @@ class LocalAudio:
         requested = str(model_override or data.get("model") or default)
         if owner is None and hasattr(self,"authorize_model"):
             self.authorize_model(request,requested)
+        native=getattr(self,"native_localai",None)
+        if native:
+            selected={"tts-1":"edge-tts","local-whisper":"faster-whisper","whisper-1":"faster-whisper"}.get(requested,requested)
+            result=await native.audio(request,kind,selected,uid,data)
+            if result is not None:return result
         external = {"edge-tts":"edgetts", "local-edge-tts":"edgetts", "faster-whisper":"whisper", "local-whisper":"whisper"}.get(requested)
         if kind == "transcribe" and not external and requested not in {m["id"] for m in MODELS}:
             options = await self.gateway.whisper_options()

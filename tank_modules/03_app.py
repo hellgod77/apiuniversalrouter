@@ -95,11 +95,13 @@ async def configure_thread_budgets():
     from embeddings_service import LocalEmbeddingService
     tank_control_plane.local_embeddings = LocalEmbeddingService(BASE_DIR, logger, state_dir=tank_control_plane.database.path.parent)
     tank_control_plane.router.local_embeddings = tank_control_plane.local_embeddings
+    tank_control_plane.local_embeddings.native_localai=getattr(tank_control_plane,"localai",None)
 
 
 @asynccontextmanager
 async def tank_lifespan(fastapi_app: FastAPI):
     await configure_thread_budgets()
+    tank_control_plane.localai.launch()
     audio = getattr(tank_control_plane, "local_audio", None)
     manager = getattr(tank_control_plane, "services", None)
     if audio and manager:
@@ -140,7 +142,7 @@ async def tank_lifespan(fastapi_app: FastAPI):
         audio.close()  # Bounded shutdown; the provider executor may already be closed.
 
 
-app = FastAPI(title="Tank v15 Modular Model Router", version=VERSION, lifespan=tank_lifespan)
+app = FastAPI(title="Tank v17 LocalAI Model Router", version=VERSION, lifespan=tank_lifespan)
 app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=os.getenv("TANK_TRUSTED_PROXY_CIDRS","127.0.0.1,::1").split(","))
 from delivery_audit import DeliveryAuditMiddleware
 

@@ -1,0 +1,67 @@
+name: 17.0.0-beta.3 test release
+on:
+  push:
+    branches: [v17.0.0-beta.3]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: beta17-release
+  cancel-in-progress: false
+jobs:
+  verify-build-release:
+    if: github.ref == 'refs/heads/v17.0.0-beta.3'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify native ZIP and installer entrypoints
+        run: |
+          python3 release-tools/package_base.py dist
+          bash -n install.sh start.sh start-docker.sh
+          bash install.sh --help
+      - name: Build and test static Docker runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          export COMPOSE_PROJECT_NAME=beta17check
+          export ROUTER_BIND_PREFIX=127.0.0.1:
+          umask 077
+          : > stack.env
+          trap 'docker compose -f portainer.yaml down -v; rm -f stack.env' EXIT
+          docker compose -f portainer-git.yaml up --build --wait --wait-timeout 240
+          curl -fsS http://127.0.0.1:18767/health | python -c 'import sys,json; r=json.load(sys.stdin); assert r["version"]=="17.0.0-beta.3" and r["bind_ipv4"]=="0.0.0.0" and r["bind_ipv6"]=="::"'
+          docker compose -f portainer.yaml exec -T router sh -ec 'test "$(id -u)" = 10001 && test -s /data/tank.v15.encryption.key && test -s /data/router/docs/agent.md'
+          docker compose -f portainer.yaml exec -T router python -c 'import urllib.request; h=urllib.request.build_opener(urllib.request.ProxyHandler({})); assert h.open("http://[::1]:8767/health").status==200'
+          pw="$(openssl rand -hex 24)"
+          printf '{"username":"beta-check","password":"%s"}' "$pw" | curl -fsS -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:18767/api/v15/setup > /dev/null
+          printf '{"username":"beta-check","password":"%s"}' "$pw" | curl -fsS -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:18767/api/v15/auth/login > /dev/null
+          docker compose -f portainer.yaml exec -T router sh -ec 'mkdir -p /data/retained && touch /data/retained/ci-persistence'
+          docker compose -f portainer.yaml down
+          docker save 4my-model-router:17.0.0-beta.3 -o "$RUNNER_TEMP/router17.tar"
+          docker image rm 4my-model-router:17.0.0-beta.3
+          docker load -i "$RUNNER_TEMP/router17.tar"
+          docker compose -f portainer.yaml up --wait --wait-timeout 180
+          docker compose -f portainer.yaml exec -T router sh -ec 'test -s /data/tank.v15.encryption.key && test -f /data/retained/ci-persistence'
+          printf '{"username":"beta-check","password":"%s"}' "$pw" | curl -fsS -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:18767/api/v15/auth/login > /dev/null
+          docker compose -f portainer.yaml down -v
+          printf 'TANK_ADMIN_USERNAME=env-admin\nTANK_ADMIN_PASSWORD=%s\n' "$pw" > stack.env
+          export ROUTER_REQUIRE_ADMIN=1
+          docker compose -f portainer.yaml up --wait --wait-timeout 180
+          printf '{"username":"env-admin","password":"%s"}' "$pw" | curl -fsS -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:18767/api/v15/auth/login > /dev/null
+          gzip -2 -c "$RUNNER_TEMP/router17.tar" > dist/4my-model-router-17.0.0-beta.3-linux-amd64.tar.gz
+          cp portainer.yaml portainer-git.yaml compose.gpu.yaml stack.env.example GITHUB-INSTALL-BETA17.md dist/
+          (cd dist && sha256sum *.zip *.tar.gz > SHA256SUMS)
+      - name: Publish verified prerelease (never latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=17.0.0-beta.3
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Prerelease already exists; not overwriting immutable assets."
+            exit 0
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Model Router 17.0.0-beta.3 (test build)" --notes-file GITHUB-INSTALL-BETA17.md --prerelease --latest=false dist/*
