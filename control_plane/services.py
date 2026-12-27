@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import ast
 import socket
+import threading
+import logging
 import os
 import shutil
 import subprocess
@@ -34,6 +36,7 @@ class LocalServiceManager:
     def __init__(self, base_dir: Path, database: ControlDatabase):
         self.base_dir = Path(base_dir).resolve()
         self.database = database
+        self._lifecycle_lock = threading.RLock()
         self.runtime_dir = Path(os.environ.get("TANK_LOCAL_SERVICE_RUNTIME_ROOT") or (self.base_dir / "runtime" / "services"))
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         self.log_dir = Path(os.environ.get("TANK_LOCAL_SERVICE_LOG_ROOT") or (self.base_dir / "runtime" / "logs"))
@@ -106,13 +109,50 @@ class LocalServiceManager:
                 pass
         return {**service, "api_key": key}
 
-    @staticmethod
-    def _process_running(pid: Any) -> bool:
+    def _managed_process(self, service):
+        """Do not mistake an unrelated process with a recycled PID for a service."""
+        if not service.get("pid"):
+            return None
         try:
-            process = psutil.Process(int(pid))
-            return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
-        except (TypeError, ValueError, psutil.Error):
-            return False
+            proc = psutil.Process(int(service["pid"]))
+            if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+                return None
+            args = proc.cmdline()
+            paths = self._paths(service["slug"])
+            expected = _venv_python(paths["venv"])
+            if len(args) < 2 or os.path.normcase(os.path.abspath(args[0])) != os.path.normcase(os.path.abspath(expected)):
+                return None
+            if service["kind"] == "edge_tts":
+                if Path(proc.cwd()).resolve() != (paths["root"] / "source").resolve() or Path(args[1]) != Path("app/server.py"):
+                    return None
+            elif service["kind"] == "whisper":
+                if Path(args[1]).name != "whisper_service.py" or Path(args[1]).parent.name != "services":
+                    return None
+            else:
+                return None
+            return proc
+        except (TypeError, ValueError, psutil.Error, OSError):
+            return None
+
+    def restore_running(self):
+        """Restore only installed, explicitly started native services."""
+        log = logging.getLogger(__name__)
+        with self._lifecycle_lock:
+            for row in self.database.local_services():
+                if not row.get("installed") or row.get("desired_state") != "running":
+                    continue
+                slug = row.get("slug")
+                if slug not in ("local-edge-tts", "local-whisper"):
+                    continue
+                try:
+                    self.start(slug)
+                    log.info("Restored managed audio service %s", slug)
+                except Exception as exc:
+                    # One unavailable optional engine must not take down the core.
+                    log.warning("Could not resume %s (%s). Check the engine log.", slug, type(exc).__name__)
+                    self.database.update_local_service(slug, last_status="start_failed",
+                        last_error="Could not resume this engine. Check its log and start it again.",
+                        desired_state="running")
 
     @staticmethod
     def _health_url(base_url: str) -> str:
@@ -150,18 +190,19 @@ class LocalServiceManager:
         result = []
         for service in self.database.local_services():
             paths = self._paths(service["slug"])
-            process_running = self._process_running(service.get("pid"))
+            process_running = self._managed_process(service) is not None
             service["process_running"] = process_running
             service["runtime_path"] = str(paths["root"])
             service["log_path"] = str(paths["log"])
-            if check_health:
+            if check_health and process_running:
                 service["health"] = self._health(service["base_url"])
             else:
                 service["health"] = {"online": process_running}
             status = "online" if service["health"].get("online") else "stopped"
             if process_running and status != "online":
                 status = "starting"
-            self.database.update_local_service(service["slug"], last_status=status)
+            if check_health and service.get("last_status") != status:
+                self.database.update_local_service(service["slug"], last_status=status)
             service["last_status"] = status
             result.append(service)
         return result
@@ -214,8 +255,12 @@ class LocalServiceManager:
         )
 
     def start(self, slug: str) -> Dict[str, Any]:
+        with self._lifecycle_lock:
+            return self._start(slug)
+
+    def _start(self, slug: str) -> Dict[str, Any]:
         service = self.database.local_service(slug)
-        if self._process_running(service.get("pid")):
+        if self._managed_process(service) is not None:
             return service
         paths = self._paths(slug)
         python = _venv_python(paths["venv"])
@@ -271,10 +316,13 @@ class LocalServiceManager:
         return self.database.local_service(slug)
 
     def stop(self, slug: str) -> Dict[str, Any]:
+        with self._lifecycle_lock:
+            return self._stop(slug)
+
+    def _stop(self, slug: str) -> Dict[str, Any]:
         service = self.database.local_service(slug)
-        pid = service.get("pid")
-        if self._process_running(pid):
-            process = psutil.Process(int(pid))
+        process = self._managed_process(service)
+        if process is not None:
             children = process.children(recursive=True)
             for child in children:
                 try:

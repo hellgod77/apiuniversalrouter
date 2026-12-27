@@ -28,7 +28,7 @@ from .router import CAPABILITY_PATHS, ModelRouter, RouterContext, _compact_histo
 from .services import LocalServiceManager
 
 
-CONTROL_VERSION = "control-v15.6.3-r5.20.8"
+CONTROL_VERSION = "control-v15.6.3-r5.20.25"
 SESSION_COOKIE = "tank_v15_session"
 NO_STORE_HEADERS = {
     "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0, private",
@@ -47,7 +47,7 @@ def should_audit_api_path(path: str) -> bool:
     if normalized == "/api/v15/status" or normalized.startswith("/api/v15/logs"):
         return False
     return (normalized.startswith(("/api/v15/", "/v1/", "/api/agent/", "/cloud/v1/"))
-            or normalized == "/mcp"
+            or normalized.rstrip("/") == "/mcp"
             or bool(re.match(r"^/(?:api/)?[A-Za-z0-9_.-]+/v1/", normalized)))
 
 def _json_body_error(exc: Exception) -> HTTPException:
@@ -237,6 +237,8 @@ class ControlPlane:
         self.model_access = ModelAccess(self.database)
         from .tool_library import ToolLibrary
         self.tool_library = ToolLibrary(self.database)
+        from result_bridge import ResultBridge
+        self.delivered=ResultBridge(self.database)
         self.router.model_access = self.model_access
         from paid_images import ImageBudget
         self.image_budget = ImageBudget(self.database)
@@ -308,11 +310,11 @@ class ControlPlane:
             return int(requested_user_id)
         return int(user["id"])
 
-    def status(self, include_health: bool = False) -> Dict[str, Any]:
+    def status(self, include_health: bool = False, compact: bool = False) -> Dict[str, Any]:
         self.require_ready()
         memory = psutil.virtual_memory()
         disk = psutil.disk_usage(str(self.base_dir))
-        telemetry = self.dashboard.stats() if self.dashboard else {}
+        telemetry = (self.dashboard.overview_stats() if compact else self.dashboard.stats()) if self.dashboard else {}
         interfaces = sorted(
             {
                 address.address
@@ -324,6 +326,26 @@ class ControlPlane:
         )
         providers = self.database.provider_definitions(include_disabled=False)
         services = self.services.list(check_health=include_health)
+        def process_memory(pid):
+            if not pid:
+                return None
+            try:return round(psutil.Process(int(pid)).memory_info().rss / 1024**2,1)
+            except (ValueError,psutil.Error):return None
+        local_engines = []
+        embeddings = getattr(self,"local_embeddings",None)
+        if embeddings:
+            status = embeddings.status()
+            local_engines.append({"slug":"local-embeddings","display_name":"MiniLM embeddings",
+                "last_status":"Installing" if status["installing"] else "Loaded" if status["loaded"] else
+                "Installed · loads on demand" if status["installed"] else "Not installed",
+                "health":{"online":status["loaded"]},"memory_mb":None})
+        audio = getattr(self,"local_audio",None)
+        if audio:
+            for row in audio.model_list():
+                if row["id"] in {"pocket-tts","moonshine-tts","moonshine-en"}:
+                    local_engines.append({"slug":row["id"],"display_name":row.get("label") or row["id"],
+                        "last_status":"Installed · loads on demand" if row.get("installed") else "Not installed",
+                        "health":{"online":False},"memory_mb":None})
         return {
             "ok": True,
             "versions": {
@@ -360,12 +382,14 @@ class ControlPlane:
                     "display_name": item["display_name"],
                     "last_status": item["last_status"],
                     "health": item.get("health", {}),
+                "memory_mb": process_memory(item.get("pid")),
                 }
                 for item in services
-            ],
+            ] + local_engines,
         }
 
     async def request_model(self, request: Request) -> str:
+        if getattr(request.state,"tank_shortcut",None):return request.state.tank_shortcut[0]
         content_type = request.headers.get("content-type", "").lower()
         if "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
             form = await request.form()
@@ -377,6 +401,11 @@ class ControlPlane:
         return str(payload.get("model") or payload.get("modelId") or "") if isinstance(payload, dict) else ""
 
     async def generic_global(self, request: Request, capability: str) -> Response:
+        if capability == "embeddings":
+            from vector_store import MODEL_ALIAS
+            if await self.request_model(request) == MODEL_ALIAS:
+                return JSONResponse(await self.vector_store.public_embed(request,await request.json()),
+                                    headers=NO_STORE_HEADERS)
         model_id = await self.request_model(request)
         try:
             request_payload = await request.json()
@@ -391,6 +420,11 @@ class ControlPlane:
         self.enforce_api_rate_limit(request)
         request.state.tank_public_model = model_id
         local_kind = str(context.profile.get("local_route_kind") or "")
+        if local_kind == "decisions":
+            from local_decisions import evaluate
+            request.state.tank_provider = "local-decisions"
+            request.state.tank_model = model_id
+            return JSONResponse(evaluate(request_payload, model_id), headers=NO_STORE_HEADERS)
         if local_kind == "audio":
             local_audio = getattr(self, "local_audio", None)
             if local_audio is None:
@@ -475,6 +509,8 @@ class ControlPlane:
             value=json.loads(result.body)
             request.state.tank_generated_count = len(value.get("data") or [])
             value.setdefault("tank_result_id", getattr(request.state,"tank_request_id",None) or uuid.uuid4().hex)
+            try:await asyncio.to_thread(self.delivered.store,request,value,self.dashboard.operational_settings()["values"].get("result_readback_seconds",600))
+            except Exception:self.logger.exception("Could not index cloud result for readback")
             return JSONResponse(value,headers={k:v for k,v in result.headers.items() if k not in ("content-length","content-type")})
         return result
 
@@ -630,6 +666,16 @@ class ControlPlane:
         rows.sort(key=lambda item: float(item.get("created_at") or 0), reverse=reverse)
         return rows[: max(1, min(500, int(limit)))]
 
+    def compact_logs(self, user, status, sort, limit, requested_user_id=None, search=""):
+        if not hasattr(self.dashboard, "log_summaries"):
+            return self.user_logs(user, status, sort, limit, requested_user_id, search)
+        suffixes = None
+        owner = None
+        if user["role"] != "admin" or requested_user_id is not None:
+            owner = self.owner_for(user, requested_user_id)
+            suffixes = self.database.user_key_suffixes(owner)
+        return self.dashboard.log_summaries(suffixes, status, sort, limit, search, owner_id=owner)
+
     def live_progress(
         self,
         user: Dict[str, Any],
@@ -639,13 +685,14 @@ class ControlPlane:
         """Return a small, secret-free projection for the real-time progress screen."""
         now = time.time()
         records = []
-        for row in self.user_logs(user, status="", sort="newest", limit=limit, requested_user_id=requested_user_id):
+        for row in self.compact_logs(user, status="", sort="newest", limit=limit, requested_user_id=requested_user_id):
             created = float(row.get("created_at") or now)
             updated = float(row.get("updated_at") or created)
             status = str(row.get("status") or "incomplete")
             terminal = status in {"complete", "failed"}
             records.append({
                 "request_id": str(row.get("request_id") or ""),
+                "ui_task_id": str(row.get("ui_task_id") or ""),
                 "provider": str(row.get("provider") or ""),
                 "model": str(row.get("model") or ""),
                 "endpoint": str(row.get("endpoint") or ""),
@@ -749,7 +796,8 @@ class ControlPlane:
         self.require_ready()
         for item in self.database.expired_request_artifacts():
             directory = self.retained_artifact_dir(int(item["user_id"]), str(item["request_id"]))
-            if directory.is_relative_to(self.base_dir / "runtime" / "retained"):
+            root=(Path(self.database.path).parent/"retained"/str(int(item["user_id"]))).resolve()
+            if directory.parent==root and directory.name==str(item["request_id"]):
                 shutil.rmtree(directory, ignore_errors=True)
             self.database.delete_request_artifact(str(item["request_id"]))
 
@@ -926,6 +974,8 @@ class ControlPlane:
             except PermissionError as exc:
                 raise HTTPException(401, str(exc)) from exc
 
+        app.state.delivered=self.delivered
+        self.delivered.routes(app,agent_identity)
         def agent_session(user):
             session = self.database.create_session(int(user["id"]), 1)
             return ({"cookie": f"{SESSION_COOKIE}={session['token']}",
@@ -985,9 +1035,17 @@ class ControlPlane:
                 provider = {"edge-tts":"local-edge-tts", "faster-whisper":"local-whisper", "voice-library":"local-voice-library"}.get(model, "local-moonshine" if model.startswith("moonshine") else "local-pocket-tts")
                 safe_fields = {key: value for key, value in data.items()
                                if key in {"input", "voice", "language", "response_format", "speed", "input_file", "model"}}
-                return self.dashboard.record_request_started(request, provider,
+                request_id = self.dashboard.record_request_started(request, provider,
                     "audio." + kind, {"model":model,"token":request.headers.get("authorization","").removeprefix("Bearer ")}, safe_fields, {}, {})
-            if stage == "failed":
+                task = str(request.headers.get("x-tank-task-id") or "")
+                self.dashboard.update(request_id, "audio_request_received", "incomplete",
+                                      audio_owner_id=uid or "", ui_task_id=task if re.fullmatch(r"[0-9a-f]{32}",task) else "")
+                return request_id
+            if stage == "progress":
+                self.dashboard.update(ident,data["phase"],"incomplete")
+            elif stage == "result_ready":
+                self.dashboard.update(ident,"audio_result_ready","complete")
+            elif stage == "failed":
                 self.dashboard.update(ident, "audio_failed", "failed", error_text=data["error"])
             else:
                 self.dashboard.update(ident, "audio_provider_completed", "incomplete",
@@ -1007,8 +1065,11 @@ class ControlPlane:
             if key_id:
                 self.router.require_model(request,{"router_key_id":key_id},model_id)
         self.local_audio.authorize_model = authorize_audio_model
+        self.local_audio.visible_models=lambda request: {m["id"].casefold() for m in self.router.models(request)["data"]}
         app.state.local_audio = self.local_audio
         self.local_audio.install_routes(app)
+        from audio_library import install_audio_library
+        install_audio_library(app, self)
         # This stable speech build keeps its original engines; LocalAI stays isolated in v17.
         self.localai = None
 
@@ -1041,12 +1102,14 @@ class ControlPlane:
                         status_code = int(getattr(response, "status_code", 500) or 500)
                         if caught is not None:
                             status_code = 500
-                        outcome = "success" if status_code < 400 else "failed"
+                        outcome = "success" if status_code < 400 and not getattr(request.state,"tank_rpc_error",None) else "failed"
                         self.key_policy.finalize(request,status_code)
                         query_keys = ",".join(sorted({str(key) for key in request.query_params.keys()}))
                         detail = {
                             "content_type": request.headers.get("content-type", ""),
                             "query_keys": query_keys,
+                            "mcp_operation":getattr(request.state,"tank_mcp_operation",""),
+                            "rpc_error":getattr(request.state,"tank_rpc_error",None),
                             "auth_failure": getattr(request.state,"tank_auth_failure",""),
                             "error": str(caught)[:500] if caught else "",
                         }
@@ -1064,7 +1127,7 @@ class ControlPlane:
                             elapsed_ms=(time.perf_counter() - started) * 1000,
                             client_ip=_client_ip(request),
                             user_agent=request.headers.get("user-agent", ""),
-                            model=str(getattr(request.state, "tank_model", "") or ""),
+                            model=str(getattr(request.state, "tank_model", "") or getattr(request.state,"tank_mcp_operation","")),
                             provider=str(getattr(request.state, "tank_provider", "") or ""),
                             request_id=str(getattr(request.state, "tank_request_id", "") or ""),
                             detail=detail,
@@ -1097,9 +1160,24 @@ class ControlPlane:
                 headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
             )
 
+        from runtime_cache import StatusSnapshot
+        import anyio
+        status_snapshot = StatusSnapshot(self.database.path.parent / "ui-status-v1.json",
+                                         lambda: self.status(compact=True))
+
         @app.get("/api/v15/status", include_in_schema=False)
         async def v15_status(health: bool = False):
-            return JSONResponse(self.status(include_health=health))
+            if health:
+                return JSONResponse(await anyio.to_thread.run_sync(lambda: self.status(True, compact=True)))
+            refresh = status_snapshot.refresh()
+            if not status_snapshot.current and refresh is not None:
+                try:
+                    await asyncio.wait_for(asyncio.shield(refresh),timeout=.35)
+                except asyncio.TimeoutError:
+                    pass
+            if not status_snapshot.current:
+                return JSONResponse({"ok":True,"status_pending":True,"versions":{"core":self.core_version}})
+            return JSONResponse({**status_snapshot.current, "snapshot_at":status_snapshot.updated})
 
         @app.get("/api/v15/query-reference", include_in_schema=False)
         async def query_reference():
@@ -1192,7 +1270,8 @@ class ControlPlane:
                     if request.method == "DELETE":
                         self.tool_library.remove(owner,name)
                     else:
-                        self.tool_library.save(owner,name,operation,str(data.get("description") or ""))
+                        self.tool_library.save(owner,name,operation,str(data.get("description") or ""),
+                            data.get("expression",""),data.get("llm_model",""))
                 except ValueError as exc:
                     raise HTTPException(422,str(exc))
                 self.database.audit(owner,"tool_library."+request.method.lower(),"named_tool",name)
@@ -1218,6 +1297,7 @@ class ControlPlane:
             instructions = (
                 "Draft a name and usage description for one existing Tank operation. "
                 "Use one operation from the list. Do not invent operations or input fields. "
+                "For tool.expression supply expression, a Python expression using text, string literals, +, strip(), upper(), lower(), title(), str() or len(). "
                 "Return a JSON object with name, operation and description. The name must use "
                 "2–40 lowercase letters, digits or underscores and start with a letter. "
                 'If the request cannot be done with these operations, return {"unsupported":true}.\n' + operations
@@ -1232,6 +1312,10 @@ class ControlPlane:
                     raise HTTPException(422, "That task needs an operation outside this tool library.")
                 fields = {field: str(proposal.get(field) or "") for field in ("name", "operation", "description")}
                 self.tool_library.validate(**fields)
+                if fields["operation"]=="tool.expression":
+                    from tool_program import evaluate
+                    fields["expression"]=proposal.get("expression") or "text.strip()"
+                    evaluate(fields["expression"],"test")
                 return fields
             except httpx.HTTPError as exc:
                 raise HTTPException(502, "Could not contact the Internal LLM.") from exc
@@ -1267,7 +1351,7 @@ class ControlPlane:
                 raise HTTPException(502, "The upstream returned an invalid model catalog.")
 
         @app.get("/api/v15/provider-accounts/{account_id}/model-fields",include_in_schema=False)
-        async def model_fields(account_id: int,request: Request,model: str,capability: str="",user_id: Optional[int]=None):
+        async def model_fields(account_id: int,request: Request,model: str,capability: str="",user_id: Optional[int]=None,refresh: bool=False):
             user = self.session_user(request)
             owner = self.owner_for(user,user_id)
             account, secret = self.database.provider_account_secret(account_id,owner)
@@ -1276,10 +1360,14 @@ class ControlPlane:
             provider = account["provider_slug"]
             cached = self.dashboard.schema_profile_get(provider,model) or {}
             schema = cached.get("schema")
-            if not schema and provider in {"wavespeed","replicate"}:
+            if (not schema or refresh) and provider in {"wavespeed","replicate"}:
                 import image as runtime
                 lookup = runtime.wavespeed_input_schema if provider == "wavespeed" else runtime.replicate_input_schema
-                schema = await asyncio.to_thread(lookup,model,secret)
+                try:
+                    schema = await asyncio.wait_for(asyncio.to_thread(
+                        lookup, model, secret, **({"refresh":refresh} if provider=="wavespeed" else {})), timeout=18)
+                except asyncio.TimeoutError:
+                    schema = None
             properties = (schema or {}).get("properties") or {}
             source = "Provider schema" if properties else ""
             if not properties and capability in {"chat","responses","completions"}:
@@ -1302,9 +1390,170 @@ class ControlPlane:
                 properties = common.get(capability,{})
                 if properties:
                     source = "Common OpenAI fields"
-            return {"source":source,"properties":{key:value for key,value in properties.items()
+            return {"source":source,"schema_confirmed": source == "Provider schema","properties":{key:value for key,value in properties.items()
                     if not re.search(r"(?i)(secret|credential|api[_-]?key|token$|^prompt$|^model$)",key)},
                     "image_fields":[key for key in properties if key in {"image","images","image_input","input_image","input_images","image_url","input_image_url","reference_images"}]}
+
+        @app.get("/api/v15/model-checks")
+        async def check_model_routes(request: Request, user_id: Optional[int] = None, public_id: str = ""):
+            user = self.session_user(request)
+            owner = self.owner_for(user, user_id)
+            profiles = await asyncio.to_thread(self.database.list_model_profiles, owner)
+            routers = await asyncio.to_thread(self.database.list_model_routers, owner)
+            by_id = {str(profile["id"]): profile for profile in profiles}
+            checks = []
+            for profile in profiles:
+                if public_id and profile["public_id"] != public_id:
+                    continue
+                if not profile["enabled"]:
+                    status, detail = "disabled", "This profile is disabled."
+                else:
+                    try:
+                        await asyncio.to_thread(self.database.provider_account_secret,
+                                               profile["provider_account_id"], owner)
+                        status, detail = "configured", "Saved connection and model are available."
+                    except (KeyError, PermissionError):
+                        status, detail = "unavailable", "The provider connection is missing or disabled."
+                if status == "configured" and profile["capability"] in {"images.edit","video.edit"}:
+                    stored = await asyncio.to_thread(self.dashboard.schema_profile_get,
+                                                     profile["provider_slug"], profile["provider_model"])
+                    fields = ((stored or {}).get("schema") or {}).get("properties") or {}
+                    key = profile["image_key"]
+                    if key and fields and key not in fields:
+                        status, detail = "invalid_image_field", "The saved image field is absent from the provider schema."
+                    elif not fields and profile["driver"] in {"wavespeed","replicate"}:
+                        status, detail = "schema_needed", "Load the edit schema before verifying source-image delivery."
+                checks.append({"name":profile["public_id"],"capability":profile["capability"],
+                               "upstream":profile["provider_model"],"status":status,"detail":detail})
+            for route in routers:
+                if public_id and route["public_id"] != public_id:
+                    continue
+                for cap, ids in route["bindings"].items():
+                    missing = [rid for rid in ids if not str(rid).startswith("local:")
+                               and (str(rid) not in by_id or not by_id[str(rid)]["enabled"])]
+                    status = "disabled" if not route["enabled"] else "missing_binding" if missing else "configured"
+                    detail = "A bound route is missing or disabled." if missing else "Saved capability bindings are present."
+                    checks.append({"name":route["public_id"],"capability":cap,"status":status,"detail":detail})
+            return {"items": checks, "type": "configuration_check", "inference_run": False}
+
+        async def verify_draft(owner, account_id, routes):
+            from cloud_discovery import verify_selection
+            account, secret = self.database.provider_account_secret(int(account_id),owner)
+            return await verify_selection(account,secret,routes)
+
+        @app.get("/api/v15/provider-accounts/{account_id}/lookup-model")
+        async def lookup_provider_model(account_id: int, model: str, request: Request, user_id: Optional[int]=None):
+            user=self.session_user(request)
+            owner=self.owner_for(user,user_id)
+            from cloud_discovery import lookup_model
+            try:
+                account,secret=self.database.provider_account_secret(account_id,owner)
+                result=await lookup_model(account,secret,model)
+            except HTTPException:
+                raise
+            except Exception as exc:
+                raise _json_body_error(exc)
+            if not result:
+                raise HTTPException(404,"The provider did not confirm this exact model ID. Check the connection or try another provider.")
+            return result
+
+        from release_admin import install_routes
+        install_routes(app,self)
+
+        @app.post("/api/v15/combined-models/restore")
+        async def restore_mapping(request:Request):
+            from combined_models import restore_routes
+            user=self.session_user(request,roles=("admin","user"),csrf=True)
+            data=await request.json()
+            owner=self.owner_for(user,data.get("user_id"))
+            try:return await asyncio.to_thread(restore_routes,self.database,int(user["id"]),owner,int(data["id"]))
+            except Exception as exc:raise _json_body_error(exc)
+
+        @app.post("/api/v15/combined-models")
+        async def create_combined_model(request: Request):
+            user=self.session_user(request,roles=("admin","user"),csrf=True)
+            payload=await request.json()
+            owner=self.owner_for(user,payload.get("user_id"))
+            sources=payload.get("sources")
+            from combined_models import CAPABILITIES,save_combined
+            if not isinstance(sources,dict) or not sources or set(sources)-set(CAPABILITIES):
+                raise HTTPException(422,"Select at least one valid endpoint and model.")
+            checks={}
+            prepared={}
+            for cap,items in sources.items():
+                many=isinstance(items,list)
+                rows=items if many else [items]
+                if not 1<=len(rows)<=20:
+                    raise HTTPException(422,"Pick between one and twenty routes per endpoint.")
+                prepared[cap]=[]
+                for source in rows:
+                    if not isinstance(source,dict):
+                        raise HTTPException(422,"Choose a saved model or provider model for each endpoint.")
+                    if source.get("profile_id"):
+                        route=self.router._resolve_route_candidate(owner,source["profile_id"])
+                        if not route:
+                            raise HTTPException(422,"A saved model is unavailable.")
+                        prepared[cap].append({"profile_id":source["profile_id"],"when":source.get("when","auto")})
+                        continue
+                    try:
+                        account=int(source["provider_account_id"])
+                    except (KeyError,TypeError,ValueError):
+                        raise HTTPException(422,"Choose a provider for each upstream model.")
+                    route={"provider_account_id":account,"provider_model":str(source.get("provider_model") or "").strip(),
+                        "capability":str(source.get("native_capability") or "chat") if cap=="vision" else cap,
+                        "vision":True if cap=="vision" else source.get("vision"),
+                        "image_key":str(source.get("image_key") or "")}
+                    if not route["provider_model"] or len(route["provider_model"])>240 or (cap=="vision" and route["capability"] not in {"chat","responses","completions"}):
+                        raise HTTPException(422,"Enter a valid model ID and native vision API.")
+                    if route["image_key"] and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,127}",route["image_key"]):
+                        raise HTTPException(422,"Enter a valid image input field.")
+                    from combined_models import delivery_fields
+                    try:
+                        route.update(delivery_fields(source))
+                    except ValueError as exc:
+                        raise HTTPException(422,str(exc))
+                    if cap not in ("images.edit","video.edit"):
+                        route["image_key"]=""
+                    checks.setdefault(account,[]).append(route)
+                    prepared[cap].append({**route,"when":source.get("when","auto")})
+                if not many:prepared[cap]=prepared[cap][0]
+            try:
+                reports=await asyncio.gather(*(verify_draft(owner,account,items) for account,items in checks.items()))
+                if request.headers.get("x-tank-agent") and any(r.get("status")!="verified" for r in reports):
+                    raise HTTPException(422,"The agent's proposed mapping was not confirmed. Existing routes were preserved.")
+                result=await asyncio.to_thread(save_combined,self.database,int(user["id"]),owner,payload,prepared)
+                return {**result,"verification":reports}
+            except HTTPException:
+                raise
+            except Exception as exc:
+                raise _json_body_error(exc)
+
+        @app.post("/api/v15/provider-accounts/{account_id}/verify-models", include_in_schema=False)
+        async def verify_cloud_models(account_id: int, request: Request):
+            user = self.session_user(request,roles=("admin","user"),csrf=True)
+            payload = await request.json()
+            owner = self.owner_for(user,payload.get("user_id"))
+            try:
+                return await verify_draft(owner,account_id,payload.get("routes"))
+            except HTTPException:
+                raise
+            except Exception as exc:
+                raise _json_body_error(exc)
+
+        @app.post("/api/v15/provider-accounts/{account_id}/import-models")
+        async def import_cloud_models(account_id: int, request: Request):
+            user = self.session_user(request, roles=("admin", "user"), csrf=True)
+            payload = await request.json()
+            owner = self.owner_for(user, payload.get("user_id"))
+            try:
+                routes = payload.get("routes")
+                check = await verify_draft(owner,account_id,routes) if payload.get("verify") is True else None
+                result = await asyncio.to_thread(self.database.import_model_capabilities,int(user["id"]),owner,account_id,routes)
+                return {**result,"verification":check} if check else result
+            except HTTPException:
+                raise
+            except Exception as exc:
+                raise _json_body_error(exc)
 
         @app.post("/api/v15/provider-accounts", include_in_schema=False)
         async def save_provider_account(request: Request):
@@ -1326,6 +1575,13 @@ class ControlPlane:
             except Exception as exc:
                 raise _json_body_error(exc)
 
+        @app.get("/api/v15/model-catalog", include_in_schema=False)
+        async def account_model_catalog(request: Request, user_id: Optional[int] = None):
+            user = self.session_user(request)
+            owner = self.owner_for(user,user_id)
+            models = await asyncio.to_thread(self.router.catalog_for_owner,owner)
+            return {"object":"list","data":models}
+
         @app.get("/api/v15/model-profiles", include_in_schema=False)
         async def model_profiles(request: Request, user_id: Optional[int] = None):
             user = self.session_user(request)
@@ -1345,7 +1601,16 @@ class ControlPlane:
             payload = await request.json()
             owner = self.owner_for(user, payload.get("user_id"))
             try:
-                return self.database.save_model_profile(int(user["id"]), owner, payload)
+                check = None
+                if payload.get("verify") is True:
+                    caps = (payload.get("query_controls") or {}).get("native_text_apis") or [payload["capability"]]
+                    check = await verify_draft(owner,payload["provider_account_id"],
+                        [{**payload,"capability":cap,"vision":(payload.get("query_controls") or {}).get("vision_input")}
+                         for cap in caps])
+                profile = self.database.save_model_profile(int(user["id"]), owner, payload)
+                return {**profile,"verification":check} if check else profile
+            except HTTPException:
+                raise
             except Exception as exc:
                 raise _json_body_error(exc)
 
@@ -1364,6 +1629,26 @@ class ControlPlane:
             user = self.session_user(request)
             owner = self.owner_for(user, user_id)
             return {"items": self.database.list_model_routers(owner)}
+
+        @app.post("/api/v15/model-routers/test", include_in_schema=False)
+        async def test_model_router(request: Request):
+            user = self.session_user(request, roles=("admin","user"), csrf=True)
+            payload = await request.json()
+            owner = self.owner_for(user,payload.get("user_id"))
+            from routing_rules import match_rule, validate_policy
+            try:
+                bindings = payload.get("bindings") or {}
+                capability = str(payload.get("capability") or "")
+                ids = [value for value in bindings.get(capability,[]) if self.router._resolve_route_candidate(owner,value)]
+                policy = validate_policy(payload.get("policy",{}),bindings)
+                index, rule = match_rule(policy,capability,str(payload.get("prompt") or "")[:7000],ids)
+            except (ValueError,TypeError,AttributeError) as exc:
+                raise HTTPException(422,str(exc))
+            if not ids:
+                raise HTTPException(422,"Select at least one available route for this capability.")
+            return {"profile_id":rule["profile_id"] if rule else str(ids[0]),"rule":index+1 if rule else None,
+                    "instruction":rule["instruction"] if rule else "",
+                    "ai_routing_skipped":not rule and bool(payload.get("ai_routing_enabled"))}
 
         @app.post("/api/v15/model-routers", include_in_schema=False)
         async def save_model_router(request: Request):
@@ -1389,8 +1674,9 @@ class ControlPlane:
         async def router_keys(request: Request, user_id: Optional[int] = None):
             user = self.session_user(request)
             owner = self.owner_for(user, user_id)
-            return {"items": [dict(item,inference_enabled=self.model_access.inference_allowed(item["id"]))
-                               for item in self.database.list_router_keys(owner)]}
+            keys = self.database.list_router_keys(owner)
+            self.model_access.annotate_keys(owner, keys)
+            return {"items":keys}
 
         @app.put("/api/v15/router-keys/{key_id}/scope",include_in_schema=False)
         async def set_router_key_scope(key_id: int,request: Request,user_id: Optional[int]=None):
@@ -1415,6 +1701,33 @@ class ControlPlane:
             self.database.audit(int(admin["id"]),"router_key.scope","router_key",str(key_id),detail={"scope":scope})
             return {"scope":scope}
 
+        @app.get("/api/v15/model-groups",include_in_schema=False)
+        @app.post("/api/v15/model-groups",include_in_schema=False)
+        @app.put("/api/v15/model-groups/{group_id}",include_in_schema=False)
+        @app.delete("/api/v15/model-groups/{group_id}",include_in_schema=False)
+        async def model_groups(request:Request,group_id:Optional[int]=None,user_id:Optional[int]=None):
+            editing=request.method!="GET"
+            user=self.session_user(request,roles=("admin","user") if editing else None,csrf=editing)
+            owner=self.owner_for(user,user_id)
+            if (request.method in ("POST","GET")) != (group_id is None):
+                raise HTTPException(422,"Check the group ID.")
+            items=self.router.assignable_catalog(owner)
+            try:
+                if request.method=="DELETE":
+                    self.model_access.delete_group(owner,user["id"],group_id)
+                elif editing:
+                    body=await request.json()
+                    if not isinstance(body,dict):
+                        raise ValueError("Enter a group name and models.")
+                    group_id=self.model_access.update_group(owner,user["id"],group_id,body,[m["id"] for m in items])
+            except KeyError:
+                raise HTTPException(404,"Model group not found.")
+            except ValueError as exc:
+                raise HTTPException(422,str(exc))
+            return {"group_id":group_id,"groups":self.model_access.groups(owner),
+                    "items":[{"id":m["id"],"global":m.get("global_model",False),
+                        "capabilities":m.get("capabilities",[])} for m in items]}
+
         @app.get("/api/v15/router-keys/{key_id}/models", include_in_schema=False)
         @app.put("/api/v15/router-keys/{key_id}/models", include_in_schema=False)
         async def router_key_models(key_id: int, request: Request, user_id: Optional[int] = None):
@@ -1424,17 +1737,20 @@ class ControlPlane:
             keys = self.database.list_router_keys(owner)
             if not any(item["id"] == key_id for item in keys):
                 raise HTTPException(404,"Key not found.")
-            choices = self.router.catalog_for_owner(owner,include_global=True)
+            choices = self.router.assignable_catalog(owner)
             if editing:
                 body = await request.json()
                 try:
-                    config = self.model_access.save(key_id,body.get("models"),body.get("include_global"),[m["id"] for m in choices])
+                    if not isinstance(body,dict) or "models" not in body:
+                        raise ValueError("Choose individual models or groups.")
+                    config = self.model_access.save(key_id,body["models"],body.get("include_global"),
+                            [m["id"] for m in choices],body.get("group_ids"))
                 except ValueError as exc:
                     raise HTTPException(422,str(exc))
                 self.database.audit(int(user["id"]),"router_key.models","router_key",str(key_id),detail=config)
             else:
                 config = self.model_access.access(key_id)
-            return {"access":config, "items": [{"id":m["id"],"global":m.get("global_model",False)} for m in choices]}
+            return {"access":config, "groups":self.model_access.groups(owner), "items": [{"id":m["id"],"global":m.get("global_model",False)} for m in choices]}
 
         @app.put("/api/v15/admin/allow-model-for-keys",include_in_schema=False)
         async def allow_model_for_keys(request: Request):
@@ -1468,12 +1784,15 @@ class ControlPlane:
             return {"items":[{"id":row["public_id"],"router_id":row["router_id"]} for row in self.model_access.global_rows()]}
 
         @app.get("/api/v15/router-keys/{key_id}/usage", include_in_schema=False)
-        async def router_key_usage(key_id: int, request: Request, user_id: Optional[int] = None):
+        async def router_key_usage(key_id: int, request: Request, user_id: Optional[int] = None, hours: int = 24):
             user = self.session_user(request)
             owner = self.owner_for(user, user_id)
             if not any(row["id"] == key_id for row in self.database.list_router_keys(owner)):
                 raise HTTPException(404,"Key not found.")
-            return {"policy": self.key_policy.config(key_id), "items": self.key_policy.usage(key_id)}
+            if hours not in {1,4,24,168}:
+                raise HTTPException(422,"Choose the last hour, four hours, day, or week.")
+            return {"policy":self.key_policy.config(key_id),"items":self.key_policy.usage(key_id,hours),
+                    "summary":self.key_policy.summary(key_id,hours), "timeline":self.key_policy.timeline(key_id,hours)}
 
         @app.put("/api/v15/router-keys/{key_id}/usage", include_in_schema=False)
         async def save_router_key_usage(key_id: int, request: Request, user_id: Optional[int] = None):
@@ -1524,17 +1843,20 @@ class ControlPlane:
                     raise ValueError("An account can have at most 10 router keys.")
                 result = self.database.create_router_key(
                     int(user["id"]), owner, payload.get("name", "key"),
-                    payload.get("access_scope", "full"), payload.get("expires_days"),
+                    payload.get("access_scope", "full"), payload.get("expires_days"), group_ids=payload.get("group_ids",[]),
                 )
                 return JSONResponse(result, headers=NO_STORE_HEADERS)
             except Exception as exc:
                 raise _json_body_error(exc)
 
         @app.delete("/api/v15/router-keys/{key_id}", include_in_schema=False)
-        async def revoke_router_key(key_id: int, request: Request, user_id: Optional[int] = None):
+        async def revoke_router_key(key_id: int, request: Request, user_id: Optional[int] = None, remove: bool = False):
             user = self.session_user(request, roles=("admin", "user"), csrf=True)
             owner = self.owner_for(user, user_id)
             try:
+                if remove:
+                    self.database.remove_inactive_router_key(int(user["id"]),owner,key_id)
+                    return {"ok":True,"removed_id":key_id}
                 self.database.revoke_router_key(int(user["id"]), owner, key_id)
                 return {"ok": True, "revoked_id": key_id}
             except Exception as exc:
@@ -1578,9 +1900,11 @@ class ControlPlane:
             limit: int = 100,
             user_id: Optional[int] = None,
             search: str = "",
+            compact: bool = False,
         ):
             user = self.session_user(request)
-            return {"items": self.user_logs(user, status, sort, limit, user_id, search)}
+            method = self.compact_logs if compact else self.user_logs
+            return {"items": await asyncio.to_thread(method, user, status, sort, limit, user_id, search)}
 
         @app.get("/api/v15/logs/stream", include_in_schema=False)
         async def logs_stream(
@@ -1599,7 +1923,7 @@ class ControlPlane:
                     if await request.is_disconnected():
                         break
                     try:
-                        payload = self.live_progress(user, limit=limit, requested_user_id=user_id)
+                        payload = await asyncio.to_thread(self.live_progress, user, limit, user_id)
                         stable_payload = dict(payload)
                         stable_payload.pop("server_time", None)
                         stable_payload["items"] = [
@@ -1677,19 +2001,40 @@ class ControlPlane:
             user = diagnostic_user(request)
             return {"items": self.user_logs(user, status=status, sort="newest", limit=max(1, min(500, limit)))}
 
+        @app.get("/api/v15/log-summary/{request_id}", include_in_schema=False)
+        async def log_summary(request_id: str, request: Request, user_id: Optional[int] = None):
+            user = diagnostic_user(request)
+            owner = self.owner_for(user, user_id)
+            item = await asyncio.to_thread(self.dashboard.request_overview_by_id, request_id)
+            files = await asyncio.to_thread(self.database.request_artifact_media, owner, request_id)
+            if not item and not files:
+                raise HTTPException(404, "Request not found.")
+            item = item or {"request_id":request_id,"status":"retained"}
+            key_suffix = item.pop("key_suffix", None)
+            audio_owner = item.pop("audio_owner_id", None)
+            if user["role"] != "admin" and not files and audio_owner != owner and key_suffix not in self.database.user_key_suffixes(owner):
+                raise HTTPException(404, "Request not found.")
+            item["media"] = [
+                {"name":f["name"],"width":f.get("width"),"height":f.get("height"),
+                 "url":f"/api/v15/artifacts/{quote(request_id,safe='')}/images/{quote(str(f['name']),safe='')}"}
+                for f in files if f.get("name")
+            ]
+            return JSONResponse(item, headers=NO_STORE_HEADERS)
+
         @app.get("/v1/diagnostics/requests/{request_id}")
         @app.get("/api/v15/logs/{request_id}", include_in_schema=False)
         async def diagnostic_request(request_id: str, request: Request, user_id: Optional[int] = None):
             user = diagnostic_user(request)
             detail = self.dashboard.request_detail_by_id(request_id)
-            if not detail:
-                raise HTTPException(404, "Request not found.")
             artifact_owner = self.owner_for(user, user_id)
             try:
                 artifact = self.artifact_detail(artifact_owner, request_id)
             except (ValueError, KeyError):
                 artifact = None
-            if user["role"] != "admin" and detail.get("key_suffix") not in self.database.user_key_suffixes(int(user["id"])) and not artifact:
+            if not detail and not artifact:
+                raise HTTPException(404, "Request not found.")
+            detail = detail or {"request_id": request_id, "status": "retained"}
+            if user["role"] != "admin" and detail.get("key_suffix") not in self.database.user_key_suffixes(int(user["id"])) and detail.get("audio_owner_id") != int(user["id"]) and not artifact:
                 raise HTTPException(404, "Request not found.")
             detail["retained"] = artifact
             return JSONResponse(detail, headers=NO_STORE_HEADERS)
@@ -1707,7 +2052,7 @@ class ControlPlane:
             except (ValueError, KeyError):
                 artifact = None
             owned_key = detail.get("key_suffix") in self.database.user_key_suffixes(owner)
-            if user.get("role") != "admin" and not owned_key and not artifact:
+            if user.get("role") != "admin" and not owned_key and detail.get("audio_owner_id") != int(user["id"]) and not artifact:
                 raise HTTPException(404, "Request not found.")
             agent = getattr(request.app.state, "agent_control", None)
             if agent is None:
@@ -1755,7 +2100,7 @@ class ControlPlane:
 
         @app.get("/api/v15/artifacts/{request_id}/images/{filename}", include_in_schema=False)
         async def retained_artifact_image(
-            request_id: str, filename: str, request: Request, user_id: Optional[int] = None
+            request_id: str, filename: str, request: Request, user_id: Optional[int] = None, thumbnail: int = 0
         ):
             user = diagnostic_user(request)
             owner = self.owner_for(user, user_id)
@@ -1776,6 +2121,27 @@ class ControlPlane:
                 ".aac": "audio/aac", ".flac": "audio/flac", ".mp4": "video/mp4", ".webm": "video/webm",
                 ".mov": "video/quicktime", ".m4v": "video/x-m4v", ".avi": "video/x-msvideo",
             }.get(Path(filename).suffix.lower(), "application/octet-stream")
+            if thumbnail:
+                if not media_type.startswith("image/") or thumbnail not in {192, 512}:
+                    raise HTTPException(422, "Choose a supported image preview size.")
+                def preview():
+                    import io
+                    from PIL import Image, ImageOps
+                    data = path.read_bytes()
+                    if entry.get("encrypted"):
+                        data = self.database.secret_box.decrypt_bytes(data)
+                    with Image.open(io.BytesIO(data)) as source:
+                        source.draft("RGB", (thumbnail, thumbnail))
+                        image = ImageOps.exif_transpose(source)
+                        image.thumbnail((thumbnail, thumbnail))
+                        output = io.BytesIO()
+                        image.convert("RGB").save(output, "JPEG", quality=76)
+                        return output.getvalue()
+                try:
+                    data = await asyncio.to_thread(preview)
+                except (OSError, ValueError) as error:
+                    raise HTTPException(422, "Could not prepare a preview for this image.") from error
+                return Response(data, media_type="image/jpeg", headers={"Cache-Control":"private, no-store"})
             if bool(entry.get("encrypted")):
                 try:
                     return Response(
@@ -1914,6 +2280,55 @@ class ControlPlane:
             changed = self.reload_callback() if self.reload_callback else []
             self.database.audit(int(admin["id"]), "module.reload", detail={"changed": changed}, client_ip=_client_ip(request))
             return {"ok": True, "changed": changed}
+
+        @app.get("/api/v15/image-output-profiles", include_in_schema=False)
+        async def image_output_profiles(request: Request):
+            self.session_user(request)
+            values = self.dashboard.operational_settings()["values"]
+            return {"items":[{"id":row["id"],"label":row["label"]} for row in values["image_output_profiles"]]}
+
+        @app.post("/api/v15/admin/operational-settings/test", include_in_schema=False)
+        async def test_operational_settings(request: Request):
+            self.session_user(request,roles=("admin",),csrf=True)
+            import image
+            from operational_settings import SCHEMA, validate
+            from image_output_profiles import preview_profile, select_profile
+            body = await request.json()
+            try:
+                settings = self.dashboard.operational_settings()["values"]
+                settings.update(validate(body.get("values") or {}))
+                group = str(body.get("group") or "")
+                if group not in {spec["group"] for spec in SCHEMA.values()}:
+                    raise ValueError("Choose a settings section to test.")
+                if group == "Image processing":
+                    profile = body.get("profile") or select_profile(settings,"")
+                    if settings["default_image_output_profile"] and not select_profile(settings,""):
+                        raise ValueError("The default image processing preset is missing.")
+                    if profile:
+                        preview = await asyncio.to_thread(preview_profile,profile,test_endpoint=body.get("test_endpoint") is True)
+                        if body.get("test_endpoint") is True and preview.get("upscaler") != "applied":
+                            raise ValueError("The upscaler did not return a usable image. Delivery would fall back to Pillow.")
+                        return {"message":"Sample image decoded successfully.", "preview":preview}
+                if group == "Prompt handling":
+                    prompt = str(body.get("prompt") or "Make a vertical image --ar 9:16")[:4000]
+                    clean,geometry,params,_ = image.parse_prompt_overrides(
+                        prompt,settings["prompt_extraction_variables"],settings["prompt_extraction_rules"])
+                    return {"message":"Prompt parsed successfully. No inference ran.","prompt":clean,
+                            "aspect_ratio":geometry.get("aspect_ratio"),"mapped_fields":sorted(params)}
+                if group == "Output":
+                    fmt = settings["output_mode"]
+                    if fmt not in {"webp","jpeg","png"}:
+                        fmt = settings["return_format_order"].split(",")[0]
+                    return {"message":"Sample image encoded and decoded successfully.",
+                            "preview":await asyncio.to_thread(preview_profile,
+                                {"id":"test","label":"Output check","format":fmt})}
+                if group == "AI repair":
+                    configured = self.database.internal_llm()
+                    if settings["repair_prompt_rewrite"] and not all(configured.get(k) for k in ("enabled","base_url","model")):
+                        raise ValueError("Enable and select the Internal LLM before using prompt rewriting.")
+                return {"message":"Settings validated. No upstream inference ran."}
+            except (TypeError,ValueError,AttributeError,OSError) as exc:
+                raise HTTPException(422,str(exc))
 
         @app.get("/api/v15/admin/operational-settings", include_in_schema=False)
         async def read_operational_settings(request: Request):
@@ -2062,6 +2477,11 @@ class ControlPlane:
         async def v15_chat(request: Request):
             return await self.generic_global(request, "chat")
 
+        @app.post("/api/v1/decisions", include_in_schema=False)
+        @app.post("/v1/decisions")
+        async def v15_decisions(request: Request):
+            return await self.generic_global(request,"decisions")
+
         @app.post("/v1/responses", include_in_schema=True)
         async def v15_responses(request: Request):
             return await self.generic_global(request, "responses")
@@ -2070,6 +2490,12 @@ class ControlPlane:
         async def v15_completions(request: Request):
             return await self.generic_global(request, "completions")
 
+        from vector_store import VectorStore, MODEL_ALIAS
+        self.vector_store = VectorStore(self)
+        self.router.vector_store = self.vector_store
+        self.vector_store.install_routes(app)
+
+        @app.post("/api/v1/embeddings", include_in_schema=False)
         @app.post("/v1/embeddings", include_in_schema=True)
         async def v15_embeddings(request: Request):
             local_embeddings = getattr(self, "local_embeddings", None)
@@ -2078,6 +2504,8 @@ class ControlPlane:
                     payload = await request.json()
                 except ValueError as exc:
                     raise HTTPException(status_code=400, detail="Embedding payload must be valid JSON.") from exc
+                if isinstance(payload,dict) and payload.get("model")==MODEL_ALIAS:
+                    return JSONResponse(await self.vector_store.public_embed(request,payload),headers=NO_STORE_HEADERS)
                 if isinstance(payload, dict) and local_embeddings.accepts(payload.get("model")):
                     try:
                         user = self.router.authenticate(request)

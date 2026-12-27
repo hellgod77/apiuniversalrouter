@@ -47,11 +47,14 @@ class MountPathMiddleware:
                     elif path != "/mcp/" and path.count("/") == 2 and path.endswith("/"):
                         # Single-segment mount, e.g. /tank/ -> the console root.
                         prefix, path = path[:-1], "/"
-            # Canonicalize /api/v1 and /<provider-slug>/api/v1 to /v1.
+            if path=="/mcp/agent.md":
+                path="/agent.md"
             if path == "/api/v1" or path.startswith("/api/v1/"):
                 path = path[4:]
-            elif path == "/api/v1":
-                path = "/v1"
+            elif re.match(r"^/api/(?:models|audio|embeddings|chat|completions|responses|images|video|videos|decisions|files)(?:/|$)",path):
+                path="/v1"+path[4:]
+            path={"/v1/images/edit":"/v1/images/edits","/v1/images/generate":"/v1/images/generations",
+                  "/v1/chat/completion":"/v1/chat/completions","/v1/response":"/v1/responses"}.get(path,path)
             parts = path.split("/")
             if len(parts) >= 4 and parts[2:4] == ["api", "v1"]:
                 del parts[2]

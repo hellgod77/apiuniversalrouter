@@ -1,20 +1,66 @@
 window.TankSettings = {
   mount(container, api, path) {
     const heading = document.createElement("h2"); heading.textContent = "Delivery, output, and prompt settings";
-    const load = document.createElement("button"); load.type = "button"; load.textContent = "Load / refresh settings";
+    const load = document.createElement("button"); load.type = "button"; load.textContent = "Refresh settings";
+    const {preview,button:action}=window.TankImageSettings;
     const body = document.createElement("div"); const message = document.createElement("p"); message.setAttribute("role", "status");
     container.append(heading, load, body, message);
+    let generation = 0;
+    window.TankSettings.clear = () => {
+      generation++;
+      load.disabled=false;
+      body.replaceChildren();
+      message.textContent="";
+    };
+    document.querySelector('#page-admin [data-panel="runtime"]').addEventListener("click",()=>{
+      if(!body.childElementCount && !load.disabled)load.click();
+    });
     load.onclick = async () => {
+      const current=++generation;
+      load.disabled=true;
+      message.textContent="Loading settings…";
       try {
-        const data = await api(path); body.replaceChildren();
+        const data = await api(path);
+        if(current!==generation)return;
+        message.textContent="";
+        body.replaceChildren();
         const nav = document.createElement("nav"); nav.className = "secondarynav"; body.append(nav);
-        const groups = [...new Set(Object.values(data.schema).map((spec) => spec.group))];
+        const visibleSettings = Object.entries(data.schema)
+          .filter(([key,spec])=>spec.group!=="Image processing" && !["imb_output_fit","imb_upscale_endpoint"].includes(key));
+        const groups = [...new Set(visibleSettings.map(([,spec])=>spec.group))];
         const form = document.createElement("form"); form.className = "editorform form-grid"; body.append(form);
+        let activeGroup=groups[0];
+        let currentFailure="";
+        const collect = (group="") => Object.fromEntries(visibleSettings
+          .filter(([,spec])=>!group || spec.group===group)
+          .map(([name,spec])=>[name,spec.type==="boolean"?form.elements[name].checked:
+            spec.type==="number"?Number(form.elements[name].value):form.elements[name].value]));
+        const verify = async (group,profile=null,testEndpoint=false,output=null) => {
+          const task=window.TankTasks?.begin("Test "+group,{page:"admin"});
+          message.textContent="Testing "+group+"…";currentFailure="";
+          try {
+            const result=await api(path+"/test",{method:"POST",body:{group,values:collect(group),profile,test_endpoint:testEndpoint}});
+            const detail=[result.message,result.aspect_ratio ? "Aspect "+result.aspect_ratio:""].filter(Boolean).join(" ");
+            message.textContent=detail;task?.complete(detail);
+            if(output)preview(result.preview,output);
+            return true;
+          } catch(error){
+            currentFailure=error.message;message.textContent="Test failed. "+error.message;task?.fail(error.message);
+            return false;
+          }
+        };
         groups.forEach((group, index) => {
           const button = document.createElement("button"); button.type = "button"; button.textContent = group; nav.append(button);
           const panel = document.createElement("fieldset"); panel.className = "settings-group"; panel.style.minWidth = "0"; panel.style.border = "0"; panel.style.gridColumn = "1 / -1"; panel.hidden = index !== 0; form.append(panel);
-          button.onclick = () => form.querySelectorAll(".settings-group").forEach((item) => item.hidden = item !== panel);
-          Object.entries(data.schema).filter(([, spec]) => spec.group === group).forEach(([name, spec]) => {
+          button.dataset.settingsGroup=group;
+          panel.dataset.settingsPanel=group;
+          button.setAttribute("aria-pressed",String(index===0));
+          button.onclick = () => {
+            activeGroup=group;currentFailure="";
+            form.querySelectorAll(".settings-group").forEach(item=>item.hidden=item!==panel);
+            nav.querySelectorAll("button").forEach(item=>item.setAttribute("aria-pressed",String(item===button)));
+          };
+          visibleSettings.filter(([, spec]) => spec.group === group).forEach(([name, spec]) => {
             const label = document.createElement("label"); label.textContent = spec.label; label.style.display = "block";
             let input;
             if (["prompt_extraction_variables","prompt_extraction_rules"].includes(name)) { input=document.createElement("input"); input.type="hidden"; }
@@ -23,6 +69,16 @@ window.TankSettings = {
               input = document.createElement("select");
               (spec.choices || []).forEach((value) => { const option = document.createElement("option"); option.value = value; option.textContent = ({passthrough:"Passthrough — preserve original bytes",auto:"Automatic — use format preference order",both:"Dual: OpenAI base64 + image link",quad:"Quad compatibility aliases (larger response)",base64:"Base64 image only",url:"Image link only",provider:"Provider's original response",base64_first:"Base64 first",url_first:"Link first"})[value] || value.toUpperCase(); input.append(option); });
             } else { input = document.createElement("input"); input.type = spec.type === "boolean" ? "checkbox" : spec.type; }
+            if(name==="return_format_order") {
+              const hidden=document.createElement("input");hidden.type="hidden";hidden.name=name;
+              const wrapper=document.createElement("div");wrapper.className="settings-control-grid";
+              const choices={"":"Unused",png:"PNG",webp:"WebP",jpeg:"JPEG"};
+              const order=String(data.values[name] || "").split(",");
+              const slots=[0,1,2].map(i=>select(choices,order[i] || ""));
+              const sync=()=>{hidden.value=slots.map(slot=>slot.value).filter(Boolean).join(",");};
+              slots.forEach((slot,i)=>{field(wrapper,["First format","Second format","Third format"][i],slot);slot.onchange=sync;});
+              sync();panel.append(hidden,wrapper);return;
+            }
             input.name = name;
             if (spec.type === "boolean") input.checked = Boolean(data.values[name]); else input.value = data.values[name] ?? "";
             if (spec.min !== undefined) { input.min = spec.min; input.max = spec.max; input.step = name === "poll_interval_seconds" ? "0.25" : "1"; }
@@ -47,17 +103,27 @@ window.TankSettings = {
               const preview=document.createElement('div');preview.className='rule-preview';const sample=document.createElement('textarea');sample.rows=2;sample.placeholder='Test a prompt: Make it portrait output --ar 9:16';const test=document.createElement('button');test.type='button';test.textContent='Test extraction (no generation)';const out=document.createElement('p');out.setAttribute('role','status');test.onclick=async()=>{test.disabled=true;out.textContent='Checking…';try{const x=await api('/api/v15/admin/prompt-rules/preview',{method:'POST',body:{prompt:sample.value,fields:form.elements.prompt_extraction_variables.value,rules:rows}});out.textContent='Aspect: '+(x.geometry.aspect_ratio||'No override')+' · mapped fields: '+Object.entries(x.provider_params||{}).map(([k,v])=>k+' = '+v).join(', ')+' · remaining prompt: '+x.prompt;}catch(e){out.textContent=e.message;}finally{test.disabled=false;}};preview.append(sample,test,out);label.append(preview);
             }
           });
+          const actions=document.createElement("div");actions.className="formactions";
+          const output=document.createElement("div");output.className="preset-preview";
+          actions.append(action("Test settings",()=>verify(group,null,false,output)),
+            action("Ask AI to fix settings",()=>window.TankRepair?.fromSettings(group,currentFailure)));
+          panel.append(actions,output);
         });
         const save = document.createElement("button"); save.type = "submit"; save.textContent = "Save settings"; form.append(save);
         const helper = document.createElement("section"); helper.className = "prompt-rules-assistant";
         helper.innerHTML = '<h3>Draft prompt rules with AI</h3><p class="formhint">Describe extraction or rewrite behavior. The assistant fills settings for review; it does not save them.</p><label>Requested change<textarea data-assistant-request rows="3" placeholder="Example: only extract an explicit --ar value; keep other text unchanged."></textarea></label><div class="formactions"><button type="button" data-draft-prompt-rules>Draft with internal AI</button></div><pre data-assistant-result hidden></pre>';
-        body.append(helper);
-        const note = document.createElement("p"); note.className = "formhint"; note.textContent = "Prompt extraction defaults to aspect ratio only. Prompt rewriting stays off unless enabled and model IDs are selected; a query override can enable one request. Rewrite instructions cannot override safety or provider validation. Review changes before saving."; body.append(note);
+        form.querySelector('[data-settings-panel="Prompt handling"]').append(helper);
+        const note = document.createElement("p"); note.className = "formhint"; note.textContent = "Prompt extraction defaults to aspect ratio only. Prompt rewriting stays off unless enabled and model IDs are selected; a query override can enable one request. Rewrite instructions cannot override safety or provider validation. Review changes before saving."; form.querySelector('[data-settings-panel="Prompt handling"]').append(note);
         form.onsubmit = async (event) => {
-          event.preventDefault(); const values = {};
-          Object.entries(data.schema).forEach(([name, spec]) => { values[name] = spec.type === "boolean" ? form.elements[name].checked : spec.type === "number" ? Number(form.elements[name].value) : form.elements[name].value; });
+          event.preventDefault(); const values = collect();
+          if (!await verify(activeGroup)) return;
           const task=window.TankTasks?.begin("Save settings",{page:"admin"}); message.textContent="Saving…";
-          try { const saved = await api(path, {method:"PUT", headers:{"content-type":"application/json"}, body:JSON.stringify(values)}); message.textContent = "Saved. New requests will use these settings."; Object.assign(data.values, saved.values || values);task?.complete("Settings saved"); }
+          try { const saved = await api(path, {method:"PUT", headers:{"content-type":"application/json"}, body:JSON.stringify(values)}); const persisted=await api(path);
+            if(Object.keys(values).some(key=>JSON.stringify(saved.values[key])!==JSON.stringify(persisted.values[key]))) throw new Error("Saved values changed before readback.");
+            message.textContent = "Saved and verified. New requests will use these settings.";
+            Object.assign(data.values, persisted.values);
+            window.dispatchEvent(new Event("tank-settings-saved"));
+            task?.complete("Settings saved and verified"); }
           catch (error) { message.textContent = "Save failed: " + error.message;task?.fail(error.message); }
         };
         helper.querySelector("[data-draft-prompt-rules]").onclick = async (event) => {
@@ -86,7 +152,8 @@ window.TankSettings = {
           } catch (error) { result.textContent = "AI draft failed: " + error.message; }
           finally { button.disabled = false; button.textContent = "Draft with internal AI"; }
         };
-      } catch (error) { message.textContent = "Could not load settings: " + error.message; }
+      } catch (error) { if(current===generation)message.textContent = "Could not load settings: " + error.message; }
+      finally { if(current===generation)load.disabled=false; }
     };
   },
 };

@@ -1,8 +1,9 @@
 {
-  "release": "15.6.3-r5.20.8",
-  "core_version": "15.6.3-r5.20.8",
-  "dashboard_version": "15.6.3-r5.20.8",
-  "build_state": "15.6.3-r5.20.8",
+  "release": "15.6.3-r5.20.25",
+  "core_version": "15.6.3-r5.20.25",
+  "dashboard_version": "15.6.3-r5.20.25",
+  "build_state": "15.6.3-r5.20.25",
   "upgrade_guide": "AUDIO-CLIENT-GUIDE.md",
-  "release_notes": "RELEASE-15.6.3-r5.20.8.md"
+  "release_notes": "RELEASE-15.6.3-r5.20.25.md",
+  "revision": "edit1"
 }

@@ -7,7 +7,7 @@ import os
 import re
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
@@ -27,7 +27,7 @@ ROLE_NAMES = ("admin", "user", "viewer")
 SLUG_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{1,63}$")
 ROUTER_KEY_IDLE_DAYS = max(1, int(os.environ.get("TANK_ROUTER_KEY_IDLE_DAYS", "60")))
 STALE_ACCOUNT_DAYS = max(1, int(os.environ.get("TANK_STALE_ACCOUNT_DAYS", "90")))
-API_REQUEST_RETENTION_DAYS = max(1, int(os.environ.get("TANK_API_REQUEST_RETENTION_DAYS", "7")))
+API_REQUEST_RETENTION_DAYS = 7
 
 
 DEFAULT_PROVIDERS = (
@@ -142,6 +142,8 @@ class ControlDatabase:
         self.path = Path(database_path or self.base_dir / "tank.v15.control.sqlite3").resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.secret_box = SecretBox(self.base_dir / "tank.v15.encryption.key")
+        from runtime_cache import DiskResponseCache
+        self.response_cache = DiskResponseCache(self.path.parent / "text-response-cache.sqlite3", self.secret_box)
         self.bootstrap_path = self.base_dir / "tank.v15.bootstrap-token.txt"
 
     @contextmanager
@@ -228,6 +230,10 @@ class ControlDatabase:
                     last_seen_at REAL NOT NULL,
                     user_agent TEXT NOT NULL DEFAULT '',
                     client_ip TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS removed_router_keys (
+                    key_id INTEGER PRIMARY KEY,
+                    removed_at REAL NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS router_keys (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -348,6 +354,14 @@ class ControlDatabase:
                     detail_json TEXT NOT NULL DEFAULT '{}',
                     client_ip TEXT NOT NULL DEFAULT ''
                 );
+                CREATE TABLE IF NOT EXISTS route_backups(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,router_id INTEGER NOT NULL REFERENCES model_routers(id) ON DELETE CASCADE,
+                    saved_at REAL NOT NULL,actor INTEGER NOT NULL,snapshot TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS model_links(
+                    slug TEXT PRIMARY KEY COLLATE NOCASE, capability TEXT NOT NULL,
+                    router_id INTEGER NOT NULL REFERENCES model_routers(id) ON DELETE CASCADE,
+                    UNIQUE(router_id,capability));
+                CREATE TABLE IF NOT EXISTS event_options (id INTEGER PRIMARY KEY,level TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS api_request_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     created_at REAL NOT NULL,
@@ -463,6 +477,7 @@ class ControlDatabase:
                     "skills_json": "TEXT NOT NULL DEFAULT '[]'",
                 },
                 "model_routers": {
+                    "policy_json": "TEXT NOT NULL DEFAULT '{}'",
                     "rate_limit_count": "INTEGER NOT NULL DEFAULT 0",
                     "rate_limit_window_seconds": "INTEGER NOT NULL DEFAULT 300",
                     "ai_intercept_mode": "TEXT NOT NULL DEFAULT 'none'",
@@ -636,8 +651,8 @@ class ControlDatabase:
                 """
                 INSERT INTO router_keys
                     (user_id, name, key_hash, key_encrypted, key_prefix, key_suffix,
-                     active, created_at)
-                VALUES (?, 'default', ?, ?, ?, ?, 1, ?)
+                     active, created_at, expires_at)
+                VALUES (?, 'default', ?, ?, ?, ?, 1, ?, ?)
                 """,
                 (
                     user_id,
@@ -646,6 +661,7 @@ class ControlDatabase:
                     key_prefix,
                     key_suffix,
                     now,
+                    None if role=="admin" else now+60*86400,
                 ),
             )
             self._audit_in_connection(
@@ -855,7 +871,7 @@ class ControlDatabase:
                 """
                 SELECT id, name, key_prefix, key_suffix, access_scope, expires_at, active, created_at, last_used_at,
                        CASE WHEN key_encrypted<>'' THEN 1 ELSE 0 END AS recoverable
-                FROM router_keys WHERE user_id=? ORDER BY created_at DESC
+                FROM router_keys WHERE user_id=? AND id NOT IN (SELECT key_id FROM removed_router_keys) ORDER BY created_at DESC
                 """,
                 (int(user_id),),
             ).fetchall()
@@ -900,20 +916,20 @@ class ControlDatabase:
             "router_key_suffix": str(row["key_suffix"]),
         }
 
-    def create_router_key(self, actor_user_id: int, user_id: int, name: str = "key", access_scope: str = "full", expires_days: Optional[int] = None) -> Dict[str, Any]:
+    def create_router_key(self, actor_user_id: int, user_id: int, name: str = "key", access_scope: str = "full", expires_days: Optional[int] = None, *, group_ids=None) -> Dict[str, Any]:
         access_scope = str(access_scope or "full").strip().lower()
         if access_scope not in {"read", "full"}:
             raise ValueError("Key access must be read or full.")
         name = str(name or "key").strip()[:80]
         if not name:
             raise ValueError("Key name is required.")
-        if expires_days in (0, "0", "", None):
-            expires_at = None
-        else:
-            expires_days = int(expires_days)
-            if expires_days < 1 or expires_days > 3650:
-                raise ValueError("Expiration must be 1–3650 days, or blank for no expiry.")
-            expires_at = time.time() + expires_days * 86400
+        if expires_days is None or expires_days == "":
+            expires_days = -1 if self.get_user(int(user_id))["role"]=="admin" else 60
+        if isinstance(expires_days,str) and re.fullmatch(r"-1|[0-9]{1,4}",expires_days):
+            expires_days=int(expires_days)
+        if type(expires_days) is not int or (expires_days != -1 and not 1 <= expires_days <= 3650):
+            raise ValueError("Choose Never (-1) or a whole number of days from 1 to 3650.")
+        expires_at = None if expires_days==-1 else time.time()+expires_days*86400
         token, prefix, suffix = generate_router_key()
         now = time.time()
         with self.connect() as connection:
@@ -936,9 +952,14 @@ class ControlDatabase:
                     now,
                 ),
             )
+            if group_ids is not None:
+                from .model_access import ModelAccess
+                ModelAccess.assign(connection,int(user_id),int(cursor.lastrowid),group_ids)
+                connection.execute("INSERT INTO key_model_access VALUES(?,?,?)",
+                                   (cursor.lastrowid,"[]",1))
             self._audit_in_connection(
                 connection, actor_user_id, "router_key.create", "router_key",
-                str(cursor.lastrowid), {"user_id": int(user_id), "suffix": suffix, "scope": access_scope, "expires_at": expires_at}, "",
+                str(cursor.lastrowid), {"user_id": int(user_id), "suffix": suffix, "scope": access_scope, "expires_at": expires_at,"group_ids":group_ids or []}, "",
             )
         return {"router_key": token, "router_key_suffix": suffix, "id": int(cursor.lastrowid), "name": name, "access_scope": access_scope, "expires_at": expires_at}
 
@@ -948,6 +969,17 @@ class ControlDatabase:
             if not cursor.rowcount:
                 raise KeyError("Active key not found for that user.")
             self._audit_in_connection(connection, actor_user_id, "router_key.revoke", "router_key", str(key_id), {"user_id": int(user_id)}, "")
+
+    def remove_inactive_router_key(self, actor_user_id: int, user_id: int, key_id: int) -> None:
+        self.deactivate_stale_router_keys()
+        with self.connect() as conn:
+            row = conn.execute("SELECT active FROM router_keys WHERE id=? AND user_id=?",(key_id,user_id)).fetchone()
+            if not row:
+                raise KeyError("Key not found for this account.")
+            if row["active"]:
+                raise ValueError("Revoke the key before removing it from the list.")
+            conn.execute("INSERT OR IGNORE INTO removed_router_keys VALUES (?,?)",(key_id,time.time()))
+            self._audit_in_connection(conn,actor_user_id,"router_key.remove","router_key",str(key_id),{}, "")
 
     def rotate_router_key(self, actor_user_id: int, user_id: int) -> Dict[str, Any]:
         with self.connect() as connection:
@@ -1005,7 +1037,7 @@ class ControlDatabase:
         if not request_id:
             raise ValueError("Request artifact needs a request ID.")
         created_at = float(payload.get("created_at") or time.time())
-        expires_at = float(payload.get("expires_at") or (created_at + 30 * 86400))
+        expires_at = 253402300799.0 if self.get_user(owner_user_id)["role"]=="admin" else float(payload.get("expires_at") or (created_at + 30 * 86400))
         with self.connect() as connection:
             connection.execute(
                 """
@@ -1056,6 +1088,13 @@ class ControlDatabase:
             item["client_response"] = _object(item.pop("client_response_json"), {})
             result.append(item)
         return result
+
+    def request_artifact_media(self, owner_user_id: int, request_id: str):
+        with self.connect() as connection:
+            row = connection.execute("""
+                SELECT files_json FROM request_artifacts WHERE user_id=? AND request_id=?
+            """, (owner_user_id, request_id)).fetchone()
+        return _object(row[0], []) if row else []
 
     def request_artifact(self, owner_user_id: int, request_id: str) -> Dict[str, Any]:
         with self.connect() as connection:
@@ -1171,6 +1210,10 @@ class ControlDatabase:
     ) -> None:
         now = time.time()
         with self.connect() as connection:
+            level=connection.execute("SELECT level FROM event_options WHERE id=1").fetchone()
+            reduced=level and level[0]!="all"
+            if reduced and status_code!=200 and outcome=="success" and status_code<400:
+                return
             connection.execute(
                 """
                 INSERT INTO api_request_events
@@ -1189,6 +1232,13 @@ class ControlDatabase:
                     str(request_id or "")[:120], _json(detail or {}),
                 ),
             )
+            if reduced and status_code==200 and outcome=="success":
+                # Use the existing user/time index, without rebuilding the full
+                # event store on first startup after an upgrade.
+                connection.execute("""DELETE FROM api_request_events WHERE id IN (
+                  SELECT id FROM api_request_events INDEXED BY api_request_user_idx
+                  WHERE user_id IS ? AND path=? AND status_code=200 AND outcome='success'
+                  ORDER BY created_at DESC,id DESC LIMIT 100 OFFSET 10)""",(user_id,path))
             connection.execute(
                 "DELETE FROM api_request_events WHERE created_at < ?",
                 (now - API_REQUEST_RETENTION_DAYS * 86400,),
@@ -1469,7 +1519,7 @@ class ControlDatabase:
             result.append(item)
         return result
 
-    def save_model_profile(self, actor_user_id: int, owner_user_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def save_model_profile(self, actor_user_id: int, owner_user_id: int, payload: Dict[str, Any], *, connection=None) -> Dict[str, Any]:
         profile_id = payload.get("id")
         account_id = int(payload.get("provider_account_id") or 0)
         account, _ = self.provider_account_secret(account_id, owner_user_id)
@@ -1482,13 +1532,20 @@ class ControlDatabase:
         capability = str(payload.get("capability") or "").strip().lower()
         if capability not in (
             "images.generate", "images.edit", "audio.speech", "audio.transcribe",
-            "audio.translate", "video.generate", "video.edit", "chat", "responses", "completions", "embeddings",
+            "audio.translate", "video.generate", "video.edit", "chat", "responses", "completions", "embeddings", "decisions",
         ):
             raise ValueError("Unsupported capability.")
         query_controls = payload.get("query_controls") or {}
         provider_params = payload.get("provider_params") or {}
         if not isinstance(query_controls, dict) or not isinstance(provider_params, dict):
             raise ValueError("Query controls and provider parameters must be objects.")
+        from text_routes import TEXT_ENDPOINTS
+        if "native_text_apis" in query_controls:
+            declared = query_controls["native_text_apis"]
+            if capability not in TEXT_ENDPOINTS or not isinstance(declared,list) or any(
+                    not isinstance(api,str) or api not in TEXT_ENDPOINTS for api in declared):
+                raise ValueError("Choose valid text APIs for this model.")
+            query_controls["native_text_apis"] = list(dict.fromkeys([capability,*declared]))
         endpoint_path = str(payload.get("endpoint_path") or "").strip()
         image_key = str(payload.get("image_key") or "").strip()
         display_name = str(payload.get("display_name") or public_id).strip()
@@ -1505,14 +1562,14 @@ class ControlDatabase:
         imb_enabled = 1 if bool(payload.get("imb_enabled", True)) else 0
         skills_json = _json(payload.get("skills") or [])
         now = time.time()
-        with self.connect() as connection:
+        with (self.connect() if connection is None else nullcontext(connection)) as con:
             if profile_id:
-                existing = connection.execute(
+                existing = con.execute(
                     "SELECT user_id FROM model_profiles WHERE id=?", (int(profile_id),)
                 ).fetchone()
                 if not existing or int(existing["user_id"]) != int(owner_user_id):
                     raise PermissionError("Model profile is not owned by this user.")
-                connection.execute(
+                con.execute(
                     """
                     UPDATE model_profiles SET provider_account_id=?, public_id=?, display_name=?,
                         provider_model=?, capability=?, endpoint_path=?, image_key=?,
@@ -1531,7 +1588,7 @@ class ControlDatabase:
                 saved_id = int(profile_id)
                 action = "model_profile.update"
             else:
-                cursor = connection.execute(
+                cursor = con.execute(
                     """
                     INSERT INTO model_profiles
                         (user_id, provider_account_id, public_id, display_name,
@@ -1551,15 +1608,83 @@ class ControlDatabase:
                 saved_id = int(cursor.lastrowid)
                 action = "model_profile.create"
             if "media_guard_enabled" in payload:
-                connection.execute("UPDATE model_profiles SET media_guard_enabled=? WHERE id=?", (int(bool(payload["media_guard_enabled"])),saved_id))
+                con.execute("UPDATE model_profiles SET media_guard_enabled=? WHERE id=?", (int(bool(payload["media_guard_enabled"])),saved_id))
             self._audit_in_connection(
-                connection, actor_user_id, action, "model_profile", str(saved_id),
+                con, actor_user_id, action, "model_profile", str(saved_id),
                 {
                     "owner_user_id": int(owner_user_id), "public_id": public_id,
                     "provider": account["provider_slug"], "capability": capability,
                 }, "",
             )
+        if connection is not None:
+            return {"id": saved_id}
         return next(item for item in self.list_model_profiles(owner_user_id) if item["id"] == saved_id)
+
+    def import_model_capabilities(self, actor_id, owner_id, account_id, routes):
+        """Add all selected capabilities together, preserving existing route settings."""
+        if not isinstance(routes, list) or not 1 <= len(routes) <= 150:
+            raise ValueError("Select between 1 and 150 capabilities.")
+        self.provider_account_secret(account_id, owner_id)
+        from text_routes import group_import
+        routes = group_import(routes)
+        added, retained = [], []
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            for route in routes:
+                if not isinstance(route, dict):
+                    raise ValueError("Each capability must be an object.")
+                alias = str(route.get("public_id") or "").strip()
+                model = str(route.get("provider_model") or "").strip()
+                cap = str(route.get("capability") or "").strip().lower()
+                image_key = str(route.get("image_key") or "").strip()
+                text_apis = route.get("native_text_apis") or []
+                if image_key and (not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,127}", image_key)
+                                  or cap not in {"images.edit", "video.edit"}):
+                    raise ValueError("Enter a valid provider image field for the edit route.")
+                if connection.execute(
+                    "SELECT 1 FROM model_routers WHERE user_id=? AND public_id=? COLLATE NOCASE",
+                    (owner_id, alias),
+                ).fetchone():
+                    raise ValueError(f"'{alias}' is a named router. Edit its routes or use a different client name.")
+                old = connection.execute(
+                    """SELECT id, provider_account_id, provider_model, image_key, enabled,query_controls_json FROM model_profiles
+                       WHERE user_id=? AND public_id=? COLLATE NOCASE AND capability=?""",
+                    (owner_id, alias, cap),
+                ).fetchone()
+                if not old and text_apis:
+                    old = connection.execute("""SELECT id,provider_account_id,provider_model,image_key,enabled,query_controls_json
+                        FROM model_profiles WHERE user_id=? AND public_id=? COLLATE NOCASE AND provider_account_id=?
+                        AND provider_model=? AND capability IN ('chat','responses','completions')
+                        ORDER BY id LIMIT 1""",(owner_id,alias,account_id,model)).fetchone()
+                if old:
+                    if old["provider_account_id"] != account_id or old["provider_model"] != model:
+                        raise ValueError(f"'{alias}' already uses a different upstream for {cap}. Open that profile to change it.")
+                    if not old["enabled"]:
+                        raise ValueError(f"'{alias}' is disabled for {cap}. Enable its saved profile first.")
+                    if image_key and image_key != old["image_key"]:
+                        connection.execute("UPDATE model_profiles SET image_key=?,updated_at=? WHERE id=?",
+                                           (image_key,time.time(),old["id"]))
+                        self._audit_in_connection(connection,actor_id,"model_profile.image_key","model_profile",
+                                                  str(old["id"]),{"image_key":image_key},"")
+                    if text_apis:
+                        saved = _object(old["query_controls_json"],{})
+                        saved["native_text_apis"] = list(dict.fromkeys([*saved.get("native_text_apis",[]),*text_apis]))
+                        if route.get("vision") is not None:
+                            saved["vision_input"] = route["vision"] is True
+                        connection.execute("UPDATE model_profiles SET query_controls_json=?,updated_at=? WHERE id=?",
+                                           (_json(saved),time.time(),old["id"]))
+                        self._audit_in_connection(connection,actor_id,"model_profile.text_apis","model_profile",
+                                                  str(old["id"]),{"apis":saved["native_text_apis"]},"")
+                    retained.append(old["id"])
+                    continue
+                saved = self.save_model_profile(actor_id, owner_id, {
+                    "provider_account_id": account_id, "public_id": alias, "provider_model": model,
+                    "capability":cap,"image_key":image_key,"cloud_exposed":True,"enabled":True,
+                    "query_controls":{**({"native_text_apis":text_apis} if text_apis else {}),
+                                      **({"vision_input":route["vision"] is True} if route.get("vision") is not None else {})},
+                }, connection=connection)
+                added.append(saved["id"])
+        return {"added": added, "existing": retained}
 
     def delete_model_profile(self, actor_user_id: int, owner_user_id: int, profile_id: int) -> None:
         with self.connect() as connection:
@@ -1604,10 +1729,13 @@ class ControlDatabase:
 
     def model_catalog(self, user_id: int) -> List[Dict[str, Any]]:
         profiles = self.list_model_profiles(user_id, include_disabled=False)
+        from text_routes import native_text_apis
         grouped: Dict[str, Dict[str, Any]] = {}
         for profile in profiles:
+            if (profile.get("query_controls") or {}).get("router_component"):
+                continue
             item = grouped.setdefault(
-                profile["public_id"],
+                profile["public_id"].casefold(),
                 {
                     "id": profile["public_id"],
                     "object": "model",
@@ -1620,7 +1748,10 @@ class ControlDatabase:
                     "profiles": [],
                 },
             )
-            item["capabilities"].append(profile["capability"])
+            flags = native_text_apis(profile) or [profile["capability"]]
+            if (profile.get("query_controls") or {}).get("vision_input") is True:
+                flags.append("vision")
+            item["capabilities"] = list(dict.fromkeys(item["capabilities"]+flags))
             item["profiles"].append(
                 {
                     "profile_id": profile["id"],
@@ -1636,13 +1767,16 @@ class ControlDatabase:
     def list_model_routers(self, user_id: int) -> List[Dict[str, Any]]:
         with self.connect() as connection:
             rows = connection.execute(
-                "SELECT * FROM model_routers WHERE user_id=? ORDER BY public_id COLLATE NOCASE",
+                """SELECT r.*,(SELECT json_group_object(capability,slug) FROM model_links WHERE router_id=r.id) AS links
+                    FROM model_routers r WHERE user_id=? ORDER BY public_id COLLATE NOCASE""",
                 (int(user_id),),
             ).fetchall()
         result = []
         for row in rows:
             item = dict(row)
+            item["links"] = _object(item["links"], {})
             item["bindings"] = _object(item.pop("bindings_json"), {})
+            item["policy"] = _object(item.pop("policy_json"), {})
             item["ai_routing_enabled"] = bool(item["ai_routing_enabled"])
             item["enabled"] = bool(item["enabled"])
             result.append(item)
@@ -1658,6 +1792,7 @@ class ControlDatabase:
             return None
         item = dict(row)
         item["bindings"] = _object(item.pop("bindings_json"), {})
+        item["policy"] = _object(item.pop("policy_json"), {})
         item["ai_routing_enabled"] = bool(item["ai_routing_enabled"])
         item["enabled"] = bool(item["enabled"])
         return item
@@ -1686,7 +1821,7 @@ class ControlDatabase:
         item["capabilities"] = _object(item.pop("capabilities_json"), [])
         return item
 
-    def save_model_router(self, actor_user_id: int, owner_user_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def save_model_router(self, actor_user_id: int, owner_user_id: int, payload: Dict[str, Any], *, connection=None) -> Dict[str, Any]:
         router_id = payload.get("id")
         public_id = str(payload.get("public_id") or "").strip()
         if not re.fullmatch(r"[A-Za-z0-9_.:@/-]{2,160}", public_id):
@@ -1706,10 +1841,12 @@ class ControlDatabase:
         allowed_caps = {
             "chat", "responses", "completions", "vision", "embeddings",
             "images.generate", "images.edit", "audio.speech", "audio.transcribe",
-            "audio.translate", "video.generate", "video.edit",
+            "audio.translate", "video.generate", "video.edit", "decisions",
         }
         cleaned = {}
-        with self.connect() as connection:
+        from contextlib import nullcontext
+        managed = connection is None
+        with (self.connect() if managed else nullcontext(connection)) as connection:
             if connection.execute(
                 "SELECT 1 FROM model_profiles WHERE user_id=? AND public_id=? COLLATE NOCASE",
                 (int(owner_user_id), public_id),
@@ -1729,6 +1866,7 @@ class ControlDatabase:
                     "local:audio:pocket-tts": "audio.speech",
                     "local:audio:edge-tts": "audio.speech",
                     "local:embeddings:minilm": "embeddings",
+                    "local:decisions:rules": "decisions",
                 }
                 for raw_id in raw_ids:
                     raw_id = str(raw_id).strip()
@@ -1756,13 +1894,8 @@ class ControlDatabase:
                             raise ValueError("A selected route is missing, disabled, or belongs to another user.")
                         source_cap = str(row["capability"])
                         route_id = profile_id
-                    if capability == "vision":
-                        valid = source_cap in {"chat", "responses", "completions"}
-                    elif capability in {"chat", "responses", "completions"}:
-                        valid = source_cap in {"chat", "responses", "completions"}
-                    else:
-                        valid = source_cap == capability
-                    if not valid:
+                    from local_decisions import supports_route
+                    if not supports_route(capability, source_cap):
                         raise ValueError(f"Selected route does not support {capability}.")
                     if route_id not in ids:
                         ids.append(route_id)
@@ -1778,29 +1911,44 @@ class ControlDatabase:
             now = time.time()
             if router_id:
                 existing = connection.execute(
-                    "SELECT user_id FROM model_routers WHERE id=?", (int(router_id),)
+                    "SELECT user_id,policy_json FROM model_routers WHERE id=?", (int(router_id),)
                 ).fetchone()
                 if not existing or int(existing["user_id"]) != int(owner_user_id):
                     raise PermissionError("Router model is not owned by this user.")
+                from routing_rules import validate_policy
+                from combined_models import snapshot_routes
+                snapshot_routes(connection,router_id,actor_user_id)
+                existing_policy = _object(existing["policy_json"], {})
+                if "policy" not in payload:
+                    existing_policy["routing_rules"] = [
+                        row for row in existing_policy.get("routing_rules", [])
+                        if row["profile_id"] in {str(item) for item in cleaned.get(row["capability"],[])}
+                    ]
+                provided_policy = payload.get("policy", {})
+                if not isinstance(provided_policy, dict):
+                    raise ValueError("Choose model options and routing rules.")
+                policy = validate_policy({**existing_policy, **provided_policy}, cleaned)
                 connection.execute(
                     """UPDATE model_routers SET public_id=?,display_name=?,bindings_json=?,
                        ai_routing_enabled=?,route_instruction=?,rate_limit_count=?,rate_limit_window_seconds=?,
-                       ai_intercept_mode=?,cloud_exposed=?,imb_enabled=?,skills_json=?,enabled=?,updated_at=? WHERE id=?""",
+                       ai_intercept_mode=?,cloud_exposed=?,imb_enabled=?,skills_json=?,policy_json=?,enabled=?,updated_at=? WHERE id=?""",
                     (public_id, display_name, _json(cleaned), ai_routing, instruction, rate_count, rate_window,
-                     intercept, cloud_exposed, imb_enabled, skills_json, enabled, now, int(router_id)),
+                     intercept, cloud_exposed, imb_enabled, skills_json, _json(policy), enabled, now, int(router_id)),
                 )
                 saved_id = int(router_id)
                 action = "model_router.update"
             else:
+                from routing_rules import validate_policy
+                policy = validate_policy(payload.get("policy",{}),cleaned)
                 cursor = connection.execute(
                     """INSERT INTO model_routers
                        (user_id,public_id,display_name,bindings_json,ai_routing_enabled,
                         route_instruction,rate_limit_count,rate_limit_window_seconds,ai_intercept_mode,
-                        cloud_exposed,imb_enabled,skills_json,enabled,created_at,updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        cloud_exposed,imb_enabled,skills_json,policy_json,enabled,created_at,updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (int(owner_user_id), public_id, display_name, _json(cleaned), ai_routing,
                      instruction, rate_count, rate_window, intercept, cloud_exposed, imb_enabled,
-                     skills_json, enabled, now, now),
+                     skills_json, _json(policy), enabled, now, now),
                 )
                 saved_id = int(cursor.lastrowid)
                 action = "model_router.create"
@@ -1809,6 +1957,8 @@ class ControlDatabase:
                 {"owner_user_id": int(owner_user_id), "public_id": public_id,
                  "capabilities": sorted(cleaned), "ai_routing_enabled": bool(ai_routing)}, "",
             )
+        if not managed:
+            return {"id":saved_id}
         return next(item for item in self.list_model_routers(owner_user_id) if item["id"] == saved_id)
 
     def delete_model_router(self, actor_user_id: int, owner_user_id: int, router_id: int) -> None:

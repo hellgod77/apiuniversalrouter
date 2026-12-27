@@ -54,8 +54,12 @@ def install_mcp(app, *, authenticate, operations, version, library=None):
             return JSONResponse({"jsonrpc":"2.0","id":None,"error":{"code":-32600,"message":"Invalid request"}},status_code=400)
         method, ident = message.get("method"), message.get("id")
         params = message.get("params", {})
+        request.state.tank_mcp_operation=str(method or "unknown")[:80]
+        if method=="tools/call" and isinstance(params,dict):
+            request.state.tank_mcp_operation+=" "+str(params.get("name") or "")[:80]
         header_version = request.headers.get("mcp-protocol-version")
         def error(code, text, *, status=200, data=None):
+            request.state.tank_rpc_error=code
             detail = {"code":code, "message":text}
             if data is not None:
                 detail["data"] = data
@@ -98,6 +102,8 @@ def install_mcp(app, *, authenticate, operations, version, library=None):
             return result({})
         if method == "tools/list":
             return result({"tools":[
+                {"name":"view_image","description":"Fetch one actual output by tank_result_id using its issuing key. Compare pixels to the user request. Never regenerate. A missing image means inspection was unavailable.",
+                 "inputSchema":{"type":"object","required":["request_id"],"properties":{"request_id":{"type":"string"},"index":{"type":"integer","minimum":0}}}},
                 {"name":"model_router.operations","description":"List authorized router operations and their input paths.",
                  "inputSchema":{"type":"object","properties":{}}},
                 {"name":"model_router.agent","description":"Read logs, configure mappings, or run a confirmed provider call. No shell execution.",
@@ -119,6 +125,26 @@ def install_mcp(app, *, authenticate, operations, version, library=None):
             name = "model_router.agent"
         else:
             operation = args.get("operation")
+        if name=="view_image" or operation=="media.view":
+            import asyncio
+            given=args.get("path",{}) if selected else args
+            try:
+                raw,mime,size=await asyncio.to_thread(app.state.delivered.get,request,str(given["request_id"]),int(given.get("index",0)))
+                if len(raw)>MAX_INLINE_MEDIA_BYTES:raise ValueError()
+                return result({"content":[{"type":"image","mimeType":mime,"data":base64.b64encode(raw).decode("ascii")}],"isError":False})
+            except (ValueError,TypeError,KeyError,HTTPException,AttributeError):
+                return result({"content":[{"type":"text","text":"Inspection unavailable. Check the original key, result ID, index, expiry and 32 MiB limit. Do not regenerate."}],"isError":True})
+        if selected and operation=="tool.expression":
+            from tool_program import run
+            import asyncio
+            item,params=args["item"],args["arguments"]
+            if item.get("llm_model") and params.get("confirm_paid") is not True:
+                return error(-32602,"Model calls require confirm_paid=true")
+            try:
+                answer=await asyncio.wait_for(run(app,request,item["expression"],item["llm_model"],params.get("text")),80)
+                return result({"content":[{"type":"text","text":answer}],"isError":False})
+            except (HTTPException,ValueError,asyncio.TimeoutError,KeyError,IndexError):
+                return error(-32602,"Tool could not complete. Check the input and model permissions.")
         if name not in {"model_router.operations","model_router.agent"}: return error(-32602,"Unknown tool")
         if name == "model_router.agent" and operation not in operations: return error(-32602,"Unknown operation")
         if operation in {"playground.run","images.generate","images.edit","chat","contracts.test","models.assist"} and args.get("confirm_paid") is not True:

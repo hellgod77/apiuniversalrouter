@@ -6,6 +6,7 @@ import json
 import re
 import threading
 from fastapi import HTTPException
+from image_repair import ImagePreflightError
 
 
 
@@ -135,34 +136,30 @@ async def maybe_enhance_image_prompt(plan, request, query_controls):
             "\\n\\nAdministrator rewrite guidance (apply only when compatible with the rules above):\\n"
             + rewrite_instruction[:12000]
         )
-    headers = {"Authorization": "Bearer " + str(cfg.get("secret") or "")} if cfg.get("secret") else {}
+    from agent_control import AgentControl
+    text = json.dumps({"creative_prompt":human_prompt[:20000]},ensure_ascii=False)
+    content = text
+    if query_controls.get("image_prompt_vision",settings["image_prompt_vision"]):
+        def thumbnail():
+            variants = plan.get("image_variants") or []
+            item = next((item for variant in variants for item in (variant.get("items") or [])
+                         if isinstance(item,(bytes,bytearray))),None)
+            if not item:
+                return None
+            try:
+                with Image.open(io.BytesIO(item)) as source:
+                    source.thumbnail((768,768))
+                    output = io.BytesIO()
+                    source.convert("RGB").save(output,format="JPEG",quality=82)
+                return "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode("ascii")
+            except (OSError,ValueError,Image.DecompressionBombError):
+                return None
+        image_url = await asyncio.to_thread(thumbnail)
+        if image_url:
+            content = [{"type":"text","text":text},{"type":"image_url","image_url":{"url":image_url}}]
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(45.0, connect=10.0)) as client:
-            response = await client.post(
-                url,
-                headers=headers,
-                json={
-                    "model": cfg["model"],
-                    "messages": [
-                        {"role": "system", "content": system_text},
-                        {
-                            "role": "user",
-                            "content": json.dumps({
-                                "creative_prompt": human_prompt[:20000],
-                                "client_skill_instructions": (
-                                    json.loads(re.search(r"# IMB\s*```json\s*(\{.*?\})\s*```", imb_suffix, flags=re.S).group(1)).get("instructions", "")
-                                    if re.search(r"# IMB\s*```json\s*(\{.*?\})\s*```", imb_suffix, flags=re.S)
-                                    else ""
-                                ),
-                            }, ensure_ascii=False),
-                        },
-                    ],
-                    "temperature": 0.2,
-                },
-            )
-        response.raise_for_status()
-        data = response.json()
-        llm_content = data["choices"][0]["message"].get("content", "")
+        llm_content = await AgentControl.call_helper({**cfg,"api_key":cfg.get("secret") or ""},[
+            {"role":"system","content":system_text},{"role":"user","content":content}])
         if isinstance(llm_content, list):
             llm_content = "".join(
                 str(part.get("text") or "")
@@ -233,6 +230,51 @@ def extract_owui_appended_query_route(request: Request, controls):
     return endpoint_mode, normalized
 
 
+schema_repair_tasks = {}
+
+
+def queue_image_schema_repair(provider, model, scope, lookup, token, attempts):
+    """Refresh the exact provider contract without admitting any generation."""
+    identity = (provider,model,scope)
+    if identity in schema_repair_tasks:
+        return schema_repair_tasks[identity][0]
+    if len(schema_repair_tasks)>=8:
+        return ""
+    from uuid import uuid4
+    repair_id = uuid4().hex
+
+    async def refresh():
+        try:
+            unknown = True
+            for index in range(attempts):
+                if index:
+                    await asyncio.sleep(min(index*2,8))
+                try:
+                    schema = await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(
+                        PROVIDER_EXECUTOR,lookup,model,token),timeout=12)
+                except (asyncio.TimeoutError,OSError,ValueError):
+                    continue
+                props = (schema or {}).get("properties") or {}
+                if props:
+                    unknown = False
+                    key = next((key for key in IMAGE_KEYS if key in props and "mask" not in key),"")
+                    if key:
+                        await asyncio.to_thread(tank_dashboard.provider_runtime_profile_put,provider,model,scope,
+                            {"image_key":key,"schema":normalized_schema_profile(schema),"verified_by":"provider_schema"},repair_id)
+                        logger.info("Schema repair %s succeeded provider=%s model=%s field=%s",repair_id,provider,model,key)
+                        return
+                    break
+            logger.info("Schema repair %s finished provider=%s model=%s status=%s",repair_id,provider,model,
+                        "schema_unavailable" if unknown else "no_image_input")
+        except Exception:
+            logger.warning("Schema repair %s failed during lookup",repair_id)
+        finally:
+            schema_repair_tasks.pop(identity,None)
+
+    schema_repair_tasks[identity] = (repair_id,asyncio.create_task(refresh()))
+    return repair_id
+
+
 async def _run_request_impl(
     provider_slug,
     mode,
@@ -253,13 +295,17 @@ async def _run_request_impl(
     provider_slug, slug_controls = parse_provider_slug_controls(provider_slug)
     parsed_query_controls = parse_query_controls(request.query_params)
     if query_controls_override:
-        parsed_query_controls.update(query_controls_override)
+        if not request.query_params or not any(key in request.query_params for key in ("hard_edge","edge_lock","hardedge","lock_edge","params")):
+            parsed_query_controls.pop("hard_edge_lock",None)
+        parsed_query_controls = merge_query_controls(query_controls_override,parsed_query_controls)
     query_controls = merge_query_controls(slug_controls, parsed_query_controls)
+    normalize_attached_images(json_data,form_data)
     requested_mode = mode
     source_image_present = request_has_source_image(
         json_data, form_data, files_data, query_controls
     )
-    if mode in ("create", "generation") and source_image_present:
+    route_locked = getattr(request.state,"tank_image_effective_capability",None) == "images.generate"
+    if mode in ("create", "generation") and source_image_present and not route_locked and image_auto_edit_enabled(query_controls):
         mode = "edit"
         logger.warning(
             "IMAGE ROUTE LOCK requested_mode=%s effective_mode=edit provider=%s "
@@ -294,18 +340,114 @@ async def _run_request_impl(
     provider_headers = dict(request.headers)
     if provider_token_override is not None:
         provider_headers["authorization"] = f"Bearer {provider_token_override}"
-    plan = build_plan(
-        provider_slug,
-        mode,
-        provider_headers,
-        json_data,
-        form_data,
-        files_data,
-        query_controls=query_controls,
-        request=request,
+    from functools import partial
+    prepare = partial(build_plan,provider_slug,mode,provider_headers,json_data,form_data,files_data,
+                      query_controls=query_controls,request=request)
+    try:
+        plan = await asyncio.wait_for(
+            asyncio.get_running_loop().run_in_executor(PROVIDER_EXECUTOR,prepare), timeout=18)
+    except asyncio.TimeoutError as exc:
+        raise ImagePreflightError("image_preparation_timeout",
+            "Tank could not prepare the image within 18 seconds. Check the image URL or upload the file and retry.",
+            retry_after=5) from exc
+    settings = tank_dashboard.operational_settings()["values"]
+    owned_route = getattr(request.state,"tank_owned_image_route",False)
+    repair_enabled = settings["technical_repair_enabled"] or (
+        owned_route and query_controls.get("technical_repair") is True
     )
+    plan["repair_image_contract"] = bool(repair_enabled or (
+        owned_route and query_controls.get("image_contract_repair",settings["image_contract_repair"])
+    ))
+    plan["image_contract_owner"] = getattr(request.state,"tank_image_contract_owner",None)
+    contract_scope = plan.get("image_contract_owner")
+    if repair_enabled and not plan.get("pure_mode"):
+        contract_scope = contract_scope or "images.contract:direct"
+        plan["image_contract_owner"] = contract_scope
+    if provider_slug == "wavespeed" and mode == "edit":
+        plan["remember_image_contract"] = not plan.get("pure_mode")
+        contract_scope = contract_scope or "images.contract:direct"
+    if mode == "edit" and plan.get("source_image_count") and provider_slug in ("wavespeed","replicate"):
+        if contract_scope and (plan["repair_image_contract"] or plan.get("remember_image_contract")):
+            saved = await asyncio.to_thread(tank_dashboard.provider_runtime_profile_get,
+                provider_slug,plan["model"],contract_scope)
+            plan["verified_image_contract"] = saved.get("profile") or {}
+        lookup = wavespeed_input_schema if provider_slug=="wavespeed" else replicate_input_schema
+        async def exact_schema(model):
+            return await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(PROVIDER_EXECUTOR, lookup, model, plan["token"]),timeout=12)
+        try:
+            schema = await exact_schema(plan["model"])
+        except asyncio.TimeoutError:
+            schema = None
+        props = (schema or {}).get("properties") or {}
+        candidates = [key for key in dict.fromkeys([plan.get("image_key"),*IMAGE_KEYS])
+                      if key and key in props and "mask" not in key]
+        validated = (plan.get("verified_image_contract") or {}).get("image_key")
+        if contract_scope and props and validated and validated not in props:
+            plan.pop("verified_image_contract",None)
+            await asyncio.to_thread(tank_dashboard.provider_runtime_profile_delete,
+                                    provider_slug,plan["model"],contract_scope)
+        if (provider_slug == "wavespeed" and not candidates and not plan.get("pure_mode")
+                and (props or not (plan.get("verified_image_contract") or {}).get("image_key"))):
+            model = plan["model"]
+            sibling = (model.removesuffix("/text-to-image")+"/image-to-image"
+                       if model.endswith("/text-to-image") else model.rstrip("/")+"/edit")
+            if not model.endswith(("/edit","/image-to-image")):
+                try:
+                    edit_schema = await asyncio.wait_for(exact_schema(sibling),timeout=5)
+                except asyncio.TimeoutError:
+                    edit_schema = None
+                edit_props = (edit_schema or {}).get("properties") or {}
+                edit_keys = [key for key in IMAGE_KEYS if key in edit_props and "mask" not in key]
+                if edit_keys:
+                    plan["model"] = sibling
+                    schema,props,candidates = edit_schema,edit_props,edit_keys
+                    # The sibling may be a different contract.
+                    plan.pop("verified_image_contract",None)
+        plan["prefetched_schema"] = schema
+        remembered = plan.get("verified_image_contract") or {}
+        if plan["image_ack_mode"] == "strict":
+            if not candidates and not (not props and remembered.get("image_key")):
+                if props:
+                    raise ImagePreflightError("edit_binding_unavailable",
+                        f"{provider_slug} did not declare an image input for this model. Choose a verified edit model or configure a Tank edit fallback.")
+                repair_id = ""
+                if repair_enabled and settings["repair_schema_background"] and not plan.get("pure_mode"):
+                    repair_id = queue_image_schema_repair(provider_slug,plan["model"],contract_scope,lookup,plan["token"],
+                                                         settings["repair_preflight_attempts"])
+                raise ImagePreflightError("image_schema_unavailable",
+                    f"Tank could not verify an image field for '{plan['model']}' on {provider_slug}. No job was submitted. "
+                    + ("Tank is checking the schema in the background. Retry after the schema refresh completes." if repair_id
+                       else "Refresh Provider fields on the saved edit model, or try again when the provider schema is available."),
+                    retry_after=15,repair_id=repair_id)
+        if plan.get("repair_image_contract") and candidates and not plan.get("pure_mode"):
+            proposed = remembered.get("image_key")
+            if proposed not in candidates:
+                proposed = plan.get("image_key") if plan.get("image_key") in candidates else candidates[0]
+            if len(candidates)>1 and not remembered and plan.get("image_key") not in candidates:
+                from agent_control import AgentControl
+                cfg = tank_control_plane.database.internal_llm(include_secret=True)
+                if cfg.get("enabled") and cfg.get("model") and cfg.get("base_url"):
+                    options = {key:str(props[key].get("description") or "")[:240] for key in candidates}
+                    try:
+                        decision = await asyncio.wait_for(AgentControl.call_helper(
+                            {**cfg,"api_key":cfg.get("secret") or ""},[
+                                {"role":"system","content":"Choose the source image field from the supplied schema. Return one exact field name."},
+                                {"role":"user","content":json.dumps(options)}
+                            ]),timeout=5)
+                        if isinstance(decision,str) and decision.strip() in candidates:
+                            proposed = decision.strip()
+                    except Exception:
+                        logger.info("Internal LLM image mapping unavailable; using the provider schema")
+            plan["schema_repair_key"] = proposed
     if mode in ("edit", "create", "generation"):
-        await maybe_enhance_image_prompt(plan, request, query_controls)
+        repair_rewrite = repair_enabled and (settings["repair_prompt_rewrite"] or
+                                             (owned_route and query_controls.get("repair_prompt_rewrite") is True))
+        if owned_route or repair_rewrite:
+            enhancement_controls = {**query_controls,"prompt_enhancement_enabled":True} if repair_rewrite else query_controls
+            try:
+                await asyncio.wait_for(maybe_enhance_image_prompt(plan,request,enhancement_controls),timeout=8)
+            except asyncio.TimeoutError:
+                plan["prompt_enhancement"] = {"status":"fallback_original","error":"Internal LLM deadline exceeded"}
     request_id = tank_dashboard.record_request_started(
         request=request,
         provider=provider_slug,
@@ -442,6 +584,10 @@ async def _run_request_impl(
             plan,
         )
         response["tank_result_id"] = request_id
+        try:
+            await asyncio.to_thread(tank_control_plane.delivered.store,request,response,tank_dashboard.operational_settings()["values"].get("result_readback_seconds",600))
+        except Exception:
+            logger.exception("Result readback unavailable request_id=%s",request_id)
         if plan.get("provider_override_result"):
             response["tank_provider_payload"] = plan["provider_override_result"]
         request.state.tank_generated_count = len(response.get("data") or [])
@@ -475,6 +621,13 @@ async def _run_request_impl(
                 plan.get("model"),
                 request_id,
             )
+        confirmed = plan.get("confirmed_image_contract")
+        if contract_scope and confirmed:
+            try:
+                await asyncio.to_thread(tank_dashboard.provider_runtime_profile_put,
+                    provider_slug,plan["model"],contract_scope,confirmed,request_id)
+            except Exception:
+                logger.exception("Could not record the verified image contract")
         learned_profile = dict(plan.get("learned_provider_profile") or {})
         if learned_profile:
             tank_dashboard.provider_runtime_profile_put(
@@ -500,6 +653,12 @@ async def _run_request_impl(
             inflight_entry["future"].set_result({"ok": True, "response": response})
         return response
     except Exception as exc:
+        if contract_scope and plan.get("image_contract_rejected"):
+            try:
+                await asyncio.to_thread(tank_dashboard.provider_runtime_profile_delete,
+                    provider_slug,plan["model"],contract_scope)
+            except Exception:
+                logger.exception("Could not invalidate the rejected image contract")
         tank_dashboard.record_request_failed(request_id, exc)
         router_user_id = tank_control_plane.retention_owner_for_request(request)
         if router_user_id:
@@ -531,6 +690,16 @@ async def _run_request_impl(
             await release_inflight_edit(inflight_key, inflight_entry)
 
 
+pending_native_images = set()
+
+
+def finish_pending_native_image(task):
+    pending_native_images.discard(task)
+    if not task.cancelled():
+        # The execution path already recorded the terminal failure in Logs.
+        task.exception()
+
+
 async def run_request(
     provider_slug,
     mode,
@@ -540,6 +709,49 @@ async def run_request(
     provider_token_override=None,
 ):
     apply_operational_settings()
+    deadline = tank_dashboard.operational_settings()["values"]["image_client_wait_seconds"]
+    previous_request_id = getattr(request.state, "tank_request_id", None)
+    work = asyncio.create_task(_run_tracked_image_request(
+        provider_slug, mode, request, query_controls_override,
+        parsed_request, provider_token_override,
+    ))
+    try:
+        if not deadline:
+            return await work
+        done, _ = await asyncio.wait({work}, timeout=deadline)
+        if done:
+            return work.result()
+        request_id = getattr(request.state, "tank_request_id", None)
+        if not request_id or request_id == previous_request_id:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+            raise ImagePreflightError(
+                "image_preflight_timeout",
+                "Tank could not prepare the image request before its deadline. "
+                "No provider job was submitted. Try again after the schema or upstream connection recovers.",
+                retry_after=15,
+            )
+        pending_native_images.add(work)
+        work.add_done_callback(finish_pending_native_image)
+        return JSONResponse({"error": {
+            "code": "image_result_pending", "type": "provider_timeout",
+            "message": "Tank reached the response deadline and is still tracking the provider. "
+                       "Check Logs for the final result before requesting another generation.",
+            "request_id": request_id,
+        }}, status_code=504, headers={"X-Request-ID": request_id})
+    except asyncio.CancelledError:
+        work.cancel()
+        raise
+
+
+async def _run_tracked_image_request(
+    provider_slug,
+    mode,
+    request: Request,
+    query_controls_override=None,
+    parsed_request=None,
+    provider_token_override=None,
+):
     try:
         return await _run_request_impl(
             provider_slug, mode, request,
@@ -559,6 +771,10 @@ async def run_request(
                 )
             except Exception as telemetry_exc:
                 logger.error("Could not record rejected request: %s", telemetry_exc)
+        request_id = getattr(request.state,"tank_request_id","")
+        if request_id and isinstance(exc,ImagePreflightError):
+            exc.detail["error"]["request_id"] = request_id
+            exc.headers["X-Request-ID"] = request_id
         raise
 
 

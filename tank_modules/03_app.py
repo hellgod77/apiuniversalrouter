@@ -45,8 +45,6 @@ def apply_operational_settings():
 async def configure_thread_budgets():
     if os.environ.get("TANK_SDK_AUTO_UPDATE","1") == "1":
         subprocess.Popen([sys.executable,str(BASE_DIR / "sdk_refresh.py")],stdin=subprocess.DEVNULL)
-    loop = asyncio.get_running_loop()
-    loop.set_default_executor(PROVIDER_EXECUTOR)
     try:
         import anyio.to_thread
 
@@ -95,17 +93,41 @@ async def configure_thread_budgets():
         reload_callback=reload_changed_provider_modules,
     )
     from embeddings_service import LocalEmbeddingService
-    tank_control_plane.local_embeddings = LocalEmbeddingService(BASE_DIR, logger)
+    tank_control_plane.local_embeddings = LocalEmbeddingService(BASE_DIR, logger, state_dir=tank_control_plane.database.path.parent)
     tank_control_plane.router.local_embeddings = tank_control_plane.local_embeddings
 
 
 @asynccontextmanager
 async def tank_lifespan(fastapi_app: FastAPI):
     await configure_thread_budgets()
+    audio = getattr(tank_control_plane, "local_audio", None)
+    manager = getattr(tank_control_plane, "services", None)
+    if audio and manager:
+        try:
+            if audio.values().get("enabled"):
+                await asyncio.to_thread(manager.restore_running)
+        except Exception as exc:
+            logger.warning("Audio service recovery unavailable (%s). See Local inference.", type(exc).__name__)
+    access = getattr(tank_control_plane, "model_access", None)
+    # Model discovery and key grants both depend on the installed variants.
+    if audio and manager:
+        if audio.values().get("enabled") and any(s["slug"]=="local-whisper" and s["installed"] and
+                         s["desired_state"]=="running" for s in tank_control_plane.database.local_services()):
+            for attempt in range(16):
+                audio.gateway._whisper_options=None
+                if (await audio.gateway.whisper_options()).get("models"):
+                    break
+                await asyncio.sleep(.5)
+    if access and access.pending():
+        await asyncio.to_thread(access.migrate,tank_control_plane.router.assignable_catalog)
     async def purge_guard_media():
         while True:
             with tank_control_plane.database.connect() as connection:
                 connection.execute("DELETE FROM paid_image_results WHERE created<=?",(time.time()-600,))
+            try:
+                await asyncio.to_thread(tank_control_plane.delivered.purge)
+            except Exception:
+                logger.warning("Delivered result cleanup deferred")
             await asyncio.sleep(60)
     purge_task=asyncio.create_task(purge_guard_media())
     try:

@@ -86,7 +86,7 @@ def test_speech_processor_rejects_unavailable_gpu_before_inference(fixture):
     assert response.status_code==422
     worker.assert_not_called()
     with patch.object(audio,'device_options',return_value={'pocket_nvidia_available':True}),patch.object(audio,'call') as worker:
-        def speak(job):
+        def speak(job,on_progress=None):
             assert job['device']=='cuda';Path(job['output_path']).write_bytes(recording());return {'sample_rate':16000}
         worker.side_effect=speak
         assert client.post('/pockettts/v1/audio/speech',json={'input':'Test','voice':'alba','response_format':'wav','device':'cuda'}).status_code==200

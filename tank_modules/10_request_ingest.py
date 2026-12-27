@@ -439,6 +439,7 @@ QUERY_PROXY_KEYS = {
     "image_ack", "image_delivery", "require_image_ack", "strict_image",
     "safety", "moderation", "safe_mode", "nsfw", "allow_nsfw", "imb", "image_metadata",
     "enhance", "prompt_enhance", "prompt_enhancement", "rewrite_prompt",
+    "auto_edit_route", "image_contract_repair", "image_route_fallback", "image_route_attempts", "image_prompt_vision",
 }
 
 
@@ -548,6 +549,15 @@ def parse_query_controls(query_params=None):
     )
     if prompt_enhancement is not None:
         controls["prompt_enhancement_enabled"] = bool(parse_boolish(prompt_enhancement, False))
+
+    for setting in ("auto_edit_route","image_contract_repair","image_route_fallback","image_prompt_vision"):
+        if setting in query:
+            controls[setting] = bool(parse_boolish(query[setting],False))
+    if "image_route_attempts" in query:
+        try:
+            controls["image_route_attempts"] = max(1,min(6,int(query["image_route_attempts"])))
+        except (TypeError,ValueError) as exc:
+            raise ValueError("image_route_attempts must be an integer from 1 to 6.") from exc
 
     image_key = first_present(query.get("imgkey"), query.get("image_key"), query.get("imagekey"))
     if image_key:

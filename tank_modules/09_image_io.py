@@ -58,6 +58,12 @@ def load_retained_proxy_media(url):
         secret_box = getattr(getattr(tank_control_plane, "database", None), "secret_box", None)
         if secret_box is None:
             return None
+        if metadata.get("issuing_key"):
+            from urllib.parse import parse_qs
+            ticket=parse_qs(urlsplit(url).query).get("ticket",[""])[0]
+            try:
+                if not ticket or secret_box.decrypt_bytes(ticket.encode())!=filename.encode():return None
+            except Exception:return None
         return secret_box.decrypt_bytes(encrypted_path.read_bytes())
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         return None
@@ -395,12 +401,19 @@ def persist_proxy_image_bytes(raw: bytes, provider_slug, headers=None, request: 
     metadata_path = cache_dir / f"{name}.json"
     encrypted_tmp = encrypted_path.with_suffix(encrypted_path.suffix + ".tmp")
     metadata_tmp = metadata_path.with_suffix(metadata_path.suffix + ".tmp")
+    issuing_key=getattr(getattr(request,"state",None),"tank_router_key_id",None)
+    expires=created+max(1,IMAGE_MEMORY_CACHE_TTL_SECONDS)
+    ticket=""
+    if issuing_key:
+        expires=min(expires,created+int(tank_dashboard.operational_settings()["values"].get("result_readback_seconds",600)))
+        ticket=secret_box.encrypt_bytes(name.encode()).decode("ascii")
     encrypted_tmp.write_bytes(secret_box.encrypt_bytes(raw))
     metadata_tmp.write_text(json.dumps({
         "provider": slug,
         "mime": mime or detect_image_mime(raw),
         "created": created,
-        "expires": created + max(1, IMAGE_MEMORY_CACHE_TTL_SECONDS),
+        "expires": expires,
+        "issuing_key":issuing_key,
         "request_id": request_id,
     }, separators=(",", ":")), encoding="utf-8")
     try:
@@ -421,7 +434,7 @@ def persist_proxy_image_bytes(raw: bytes, provider_slug, headers=None, request: 
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             continue
     prune_image_memory_cache()
-    path = f"/{slug}/images/{name}"
+    path = f"/{slug}/images/{name}"+("?ticket="+ticket if ticket else "")
     base_url = public_base_url_from_headers(headers=headers, request=request)
     return f"{base_url}{path}" if base_url else path
 
@@ -504,6 +517,9 @@ def image_dims(items):
     return None, None
 
 
+from image_repair import image_values
+
+
 def collect_images(image_key, json_data, form_data, files_data, request: Optional[Request] = None):
     items = []
     for values in (files_data or {}).values():
@@ -521,7 +537,7 @@ def collect_images(image_key, json_data, form_data, files_data, request: Optiona
             value = json_data.get(key) if key in json_data else form_data.get(key)
             if value is None:
                 continue
-            for one in (value if isinstance(value, list) else [value]):
+            for one in image_values(value):
                 item = coerce_image_item(one, request=request)
                 if item is not None:
                     items.append(item)
@@ -530,9 +546,57 @@ def collect_images(image_key, json_data, form_data, files_data, request: Optiona
     return items
 
 
+def normalize_attached_images(json_data, form_data):
+    """Forward only explicit, typed image attachments from client wrappers."""
+    from image_repair import unwrap_sources
+    unwrap_sources(json_data)
+    unwrap_sources(form_data)
+    if any(next(image_values(json_data.get(key)),None) is not None for key in IMAGE_KEYS):
+        return
+    images = []
+    for field in ("attachments","input","content"):
+        values = json_data.get(field)
+        if values is None and isinstance(form_data.get(field),str):
+            raw = form_data[field].strip()
+            values = safe_json(raw) if raw.startswith("[") and len(raw) <= MAX_IMAGE_ATTACHMENT_JSON else None
+        if not isinstance(values,list):
+            continue
+        other_parts = []
+        for part in values:
+            found = []
+            if isinstance(part,dict):
+                content_type = str(part.get("content_type") or part.get("mime_type") or "").lower()
+                if part.get("type") in ("image","input_image","image_url") or content_type.startswith("image/"):
+                    found = list(image_values(part))
+            if found:
+                images.extend(found)
+            else:
+                other_parts.append(part)
+        if len(other_parts)!=len(values):
+            if field in json_data:
+                if other_parts:
+                    json_data[field] = other_parts
+                else:
+                    json_data.pop(field)
+            elif field in form_data:
+                if other_parts:
+                    form_data[field] = json.dumps(other_parts)
+                else:
+                    form_data.pop(field)
+    if images:
+        if json_data:
+            json_data["images"] = images
+        else:
+            form_data["images"] = images
+
+
+MAX_IMAGE_ATTACHMENT_JSON = 32 * 1024 * 1024
+
+
 def request_has_source_image(json_data, form_data, files_data, query_controls=None):
     """Detect edit intent without downloading or decoding the source image twice."""
-    if any(item for values in (files_data or {}).values() for item in values):
+    if any(item for key,values in (files_data or {}).items()
+           if not str(key).startswith("mask") for item in values):
         return True
 
     controls = dict(query_controls or {})
@@ -550,16 +614,11 @@ def request_has_source_image(json_data, form_data, files_data, query_controls=No
         keys.append(str(model).strip().split("/", 1)[0])
     keys.extend(IMAGE_KEYS)
 
-    for key in dict.fromkeys(key for key in keys if key):
+    for key in dict.fromkeys(key for key in keys if key and not key.startswith("mask")):
         value = json_data.get(key) if key in json_data else form_data.get(key)
         if value is None:
             continue
-        values = value if isinstance(value, (list, tuple)) else [value]
-        if any(
-            (isinstance(item, (bytes, bytearray, memoryview)) and len(item) > 0)
-            or (isinstance(item, str) and bool(item.strip()))
-            for item in values
-        ):
+        if next(image_values(value),None) is not None:
             return True
     return False
 

@@ -1,0 +1,68 @@
+name: R25 edit1 release
+on:
+  push:
+    branches: [r25-edit1]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: r25-edit1-release
+  cancel-in-progress: false
+jobs:
+  verify-build-release:
+    if: github.ref == 'refs/heads/r25-edit1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Rebuild and verify signed native ZIP
+        run: |
+          python3 release-tools/package_base.py dist
+          bash -n install.sh start.sh start-docker.sh
+          bash install.sh --help
+      - name: Build Docker, check health and test image import and persistence
+        shell: bash
+        run: |
+          set -euo pipefail
+          export COMPOSE_PROJECT_NAME=r25check
+          export ROUTER_BIND_IP=127.0.0.1
+          export ROUTER_REQUIRE_ADMIN=1
+          umask 077
+          printf 'TANK_ADMIN_PASSWORD=%s\n' "$(openssl rand -hex 24)" > stack.env
+          trap 'docker compose -f portainer.yaml down -v; rm -f stack.env' EXIT
+          docker compose -f portainer-git.yaml up --build --wait --wait-timeout 180
+          curl -fsS http://127.0.0.1:18765/health
+          docker compose -f portainer.yaml exec -T router sh -ec 'test "$(id -u)" = 10001 && test -s /data/tank.v15.encryption.key && test -s /data/router/docs/agent.md'
+          docker compose -f portainer.yaml exec -T router python -c 'import json; assert json.load(open("/data/router/RELEASE.json"))["revision"] == "edit1"'
+          docker compose -f portainer.yaml down
+          docker save 4my-model-router:15.6.3-r5.20.25-edit1 -o "$RUNNER_TEMP/router.tar"
+          docker image rm 4my-model-router:15.6.3-r5.20.25-edit1
+          docker load -i "$RUNNER_TEMP/router.tar"
+          : > stack.env
+          docker compose -f portainer.yaml up --wait --wait-timeout 180
+          curl -fsS http://127.0.0.1:18765/health
+          docker compose -f portainer.yaml exec -T router test -s /data/tank.v15.encryption.key
+          gzip -2 -c "$RUNNER_TEMP/router.tar" > dist/4my-model-router-15.6.3-r5.20.25-edit1-linux-amd64.tar.gz
+          cp portainer.yaml portainer-git.yaml portainer-gpu.yaml portainer-git-gpu.yaml stack.env.example GITHUB-INSTALL-R25.md dist/
+          (cd dist && sha256sum *.zip *.tar.gz > SHA256SUMS)
+      - name: Publish verified versioned release as latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=r5.20.25-edit1
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; not overwriting immutable assets."
+            exit 0
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Model Router 15.6.3-r5.20.25 edit1 (2026-12-27)" --notes-file GITHUB-INSTALL-R25.md --latest dist/*
+          for alias in r5.20.25 latest; do
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$alias" >/dev/null 2>&1; then
+              echo "Tag $alias already exists; leave it alone."
+            else
+              gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$alias" -f "sha=$GITHUB_SHA"
+            fi
+          done

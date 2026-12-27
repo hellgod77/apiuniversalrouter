@@ -37,7 +37,7 @@ class AudioGateway:
             if not isinstance(value,dict) or not isinstance(value.get("models"),list): raise ValueError("Invalid capability reply")
         except (HTTPException,ValueError) as exc:
             value={"models":[],"hardware":{"nvidia_available":False},"error":getattr(exc,"detail",str(exc))}
-        self._whisper_options=(time.monotonic(),value)
+        self._whisper_options=(time.monotonic() - (28 if "error" in value else 0),value)
         return value
 
     def backend(self, slug):
@@ -132,7 +132,7 @@ class AudioGateway:
 
     async def run(self, request, slug, kind, *, owner=None, data=None):
         if not self.audio.values()["enabled"]:
-            raise HTTPException(503, "Local audio is disabled. Enable audio at the top of Local inference → Audio engines.")
+            raise HTTPException(503, "Local audio is disabled. Enable audio in Local inference → Engine settings.")
         uid = self.audio.authenticate(request, False) if owner is None else owner
         if not self.audio.values()["enabled"]:
             raise HTTPException(503, "Local audio is disabled.")
@@ -162,6 +162,8 @@ class AudioGateway:
                 if not payload.get("voice"):
                     settings = self.audio.values()
                     payload["voice"] = settings["voice"] if settings["tts_model"] == "edge-tts" else "alloy"
+                if self.audio.audit:
+                    self.audio.audit(ident, uid, spec["id"], kind, "progress", {"phase":"waiting_for_speech_service"}, request)
                 client, reply = await self.open_upstream_stream(slug, "audio/speech", method="POST", json=payload)
                 if reply.status_code >= 400:
                     try:
@@ -181,6 +183,8 @@ class AudioGateway:
                         await client.aclose()
                     raise HTTPException(502, "The speech backend returned a non-audio response: " + body)
 
+                if self.audio.audit:
+                    self.audio.audit(ident, uid, spec["id"], kind, "progress", {"phase":"receiving_audio"}, request)
                 content_type = reply.headers.get("content-type", "audio/mpeg").split(";", 1)[0]
                 async def relay_audio():
                     total = 0
@@ -251,7 +255,17 @@ class AudioGateway:
     def install_routes(self, app):
         original_count = len(app.router.routes)
 
+        def visible(request):
+            token=request.headers.get("authorization","").strip().split() or [""]
+            if not any(value.startswith("tank_sk_") for value in (token[-1], request.headers.get("x-api-key","").strip())):
+                return None
+            return self.audio.visible_models(request)
+
+        def restrict(data,allowed):
+            return data if allowed is None else [item for item in data if item["id"].casefold() in allowed]
+
         async def voice_catalog(request: Request):
+            allowed=visible(request)
             try:
                 uid = self.audio.authenticate(request, False)
             except HTTPException as exc:
@@ -261,6 +275,12 @@ class AudioGateway:
                     raise
                 uid = None
             model = request.query_params.get("model") or self.audio.values()["tts_model"]
+            if allowed is not None and model.casefold() not in allowed:
+                if request.query_params.get("model"):
+                    return {"object":"list","data":[],"voices":[]}
+                model=next((m for m in ("tts-1","tts-1-hd","edge-tts","moonshine-tts","pocket-tts") if m in allowed),"")
+                if not model:
+                    return {"object":"list","data":[],"voices":[]}
             if model in {"tts-1","tts-1-hd"}:
                 model = self.audio.values()["tts_model"]
             hidden = self.audio.catalog_hidden() if hasattr(self.audio, "catalog_hidden") else set()
@@ -280,12 +300,13 @@ class AudioGateway:
             return {"object": "list", "data": data,
                     "voices": [str(item["id"]) for item in data if isinstance(item, dict) and item.get("id")]}
 
-        async def audio_models():
+        async def audio_models(request: Request):
+            allowed=visible(request)
             rows = self.audio.model_list()
             options = await self.whisper_options()
             rows.extend(m for m in options.get("models", []) if m.get("installed") or m.get("loaded"))
             hidden = self.audio.catalog_hidden() if hasattr(self.audio,"catalog_hidden") else set()
-            return {"object": "list", "data": [m for m in rows if m["id"] not in hidden]}
+            return {"object": "list", "data": [m for m in restrict(rows,allowed) if m["id"] not in hidden]}
 
         for prefix in ("/v1", "/api/v1"):
             app.add_api_route(prefix + "/audio/voices", voice_catalog, methods=["GET"])
@@ -297,6 +318,7 @@ class AudioGateway:
         def endpoint(slug):
             async def routed(request: Request, audio_tail: str):
                 tail = audio_tail.strip("/")
+                allowed=visible(request) if request.method=="GET" else None
                 if request.method == "GET" and tail in {"models", "audio/models"}:
                     if slug in BACKENDS:
                         data = [m for m in self.models() if m["id"] == BACKENDS[slug]["id"]]
@@ -307,8 +329,11 @@ class AudioGateway:
                             data.extend(options.get("models",[]))
                     else:
                         data = [m for m in self.audio.model_list() if m["id"] in LOCAL_SLUGS[slug]]
-                    return {"object": "list", "data": data}
+                    return {"object": "list", "data": restrict(data,allowed)}
                 if request.method == "GET" and tail in {"voices", "audio/voices", "audio/speech/voices"}:
+                    engines={"edgetts":{"edge-tts"},"whisper":{"faster-whisper"},**{k:set(v) for k,v in LOCAL_SLUGS.items()}}
+                    if allowed is not None and not allowed.intersection(engines.get(slug,set())):
+                        return {"object":"list","data":[],"voices":[]}
                     # Voice names are public catalog data. Some clients call
                     # this discovery route without forwarding the API key (or
                     # send a provider key instead of the Tank key), even when
@@ -321,7 +346,7 @@ class AudioGateway:
                         if exc.status_code != 401:
                             raise
                         uid = None
-                    data = await self.voices(slug) if slug in BACKENDS else self.audio.public_voices(uid, models=LOCAL_SLUGS[slug])
+                    data = await self.voices(slug) if slug in BACKENDS else self.audio.public_voices(uid, models=[m for m in LOCAL_SLUGS[slug] if allowed is None or m in allowed])
                     return {"object": "list", "data": data,
                             "voices": [str(item["id"]) for item in data if isinstance(item, dict) and item.get("id")]}
                 try:
@@ -339,6 +364,20 @@ class AudioGateway:
                     auth_data = await self.audio.read_data(request)
                     target = str(auth_data.get("model") or (BACKENDS[slug]["id"] if slug in BACKENDS else LOCAL_SLUGS[slug][0]))
                     try:
+                        if slug=="edgetts":
+                            target="edge-tts"
+                        elif slug=="whisper":
+                            choice=auth_data.get("whisper_model")
+                            if choice and choice!="default":
+                                target=str(choice)
+                            if target in ("whisper-1","local-whisper"):
+                                target="faster-whisper"
+                            if target!="faster-whisper":
+                                models=await self.whisper_options()
+                                if not any(m["id"]==target and (m.get("loaded") or m.get("installed")) for m in models["models"]):
+                                    target="faster-whisper"
+                        elif target in ("whisper-1","tts-1","tts-1-hd") or not auth_data.get("model"):
+                            target="moonshine-en" if kind=="transcribe" else ("pocket-tts" if slug=="pockettts" else "moonshine-tts")
                         self.audio.authorize_model(request,target)
                     except PermissionError as exc:
                         raise HTTPException(403,str(exc)) from exc

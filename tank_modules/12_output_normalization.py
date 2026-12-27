@@ -13,8 +13,9 @@ def normalize_output_for_openai(output, policy, provider_slug, request: Optional
     if primary_channel not in ("url", "b64_json"):
         primary_channel = "b64_json"
     fit_mode = (plan or {}).get("imb_output_fit","off")
-    output_fit = fit_mode in {"pillow","endpoint"}
-    passthrough = bool((plan or {}).get("return_passthrough")) and not output_fit
+    output_profile = (plan or {}).get("image_output_profile")
+    output_fit = not output_profile and fit_mode in {"pillow","endpoint"}
+    passthrough = bool((plan or {}).get("return_passthrough")) and not (output_fit or output_profile)
     return_quality = (plan or {}).get("return_quality", RETURN_IMAGE_QUALITY)
     try:
         return_quality = max(1, min(100, int(return_quality)))
@@ -415,7 +416,15 @@ def normalize_output_for_openai(output, policy, provider_slug, request: Optional
                 )
         provider_info = raw_info
         fit = None
-        if output_fit and target_width and target_height and actual_width and actual_height and size_mismatch:
+        if output_profile:
+            try:
+                from image_output_profiles import process_image
+                raw, fit = process_image(raw,(int(target_width or 0),int(target_height or 0)),output_profile)
+                raw_info = image_bytes_info(raw)
+                fit["preset"] = output_profile["id"]
+            except (OSError,ValueError,TypeError) as exc:
+                fit = {"preset":output_profile["id"],"processing":"skipped","reason":type(exc).__name__}
+        if not output_profile and output_fit and target_width and target_height and actual_width and actual_height and size_mismatch:
             try:
                 from PIL import ImageFilter, ImageOps
                 width, height = int(target_width), int(target_height)
@@ -474,6 +483,8 @@ def normalize_output_for_openai(output, policy, provider_slug, request: Optional
         converted_cache = {}
 
         def converted_for(channel, format_order):
+            if output_profile and fit and fit.get("processing") == "applied" and output_profile["format"] != "inherit":
+                return raw, proxy_image_extension(raw)
             cache_key = (channel, tuple(format_order or []), return_quality)
             if cache_key not in converted_cache:
                 source_pixels = int(raw_info.get("width") or 0) * int(raw_info.get("height") or 0)

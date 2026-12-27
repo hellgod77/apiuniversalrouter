@@ -149,6 +149,7 @@ CAPABILITY_PATHS = {
     "responses": "/responses",
     "completions": "/completions",
     "embeddings": "/embeddings",
+    "decisions": "/decisions",
 }
 
 
@@ -175,7 +176,7 @@ def bearer_token(request: Request) -> str:
     authorization = request.headers.get("authorization", "").strip()
     if authorization.lower().startswith("bearer "):
         return authorization.split(None, 1)[1].strip()
-    return request.headers.get("x-api-key", "").strip()
+    return (request.headers.get("x-api-key") or request.headers.get("x-goog-api-key") or "").strip()
 
 
 @dataclass
@@ -275,6 +276,9 @@ class ModelRouter:
     def shared_local_models(self):
         audio = getattr(self, "local_audio", None)
         rows = audio.model_list() if audio else []
+        from local_decisions import MODEL_ID as decisions_id
+        rows.append({"id":decisions_id, "object":"model", "capability":"decisions",
+                     "owned_by":"4my-local", "created":0, "ready":True, "installed":True})
         if audio:
             for alias, model_field, cap in (("tts-1","tts_model","audio.speech"), ("whisper-1","stt_model","audio.transcribe")):
                 rows.append({"id": alias, "provider_model": audio.values()[model_field], "capability": cap,
@@ -285,6 +289,11 @@ class ModelRouter:
         embeddings = getattr(self, "local_embeddings", None)
         if embeddings:
             rows.extend(embeddings.model_list())
+        vector_store=getattr(self,"vector_store",None)
+        if vector_store and vector_store.config().get("enabled"):
+            from vector_store import MODEL_ALIAS
+            rows.append({"id":MODEL_ALIAS,"object":"model","created":0,
+                         "owned_by":"tank-vectors","capability":"embeddings"})
         for row in rows:
             if row.get("capability"):
                 row.setdefault("capabilities", [row["capability"]])
@@ -312,6 +321,10 @@ class ModelRouter:
         model_access = getattr(self,"model_access",None)
         if include_global and model_access:
             for row in model_access.global_rows():
+                if row["owner_id"]==owner_id:
+                    for entry in data:
+                        if entry["id"].casefold()==row["public_id"].casefold() and entry.get("router_tree"):
+                            entry["global_model"]=True
                 if row["public_id"].casefold() in known or row["owner_id"] == owner_id:
                     continue
                 data.append({"id":row["public_id"],"object":"model","owned_by":"tank-router",
@@ -319,6 +332,10 @@ class ModelRouter:
                              "capabilities":sorted(json.loads(row["bindings_json"])),
                              "display_name":row["display_name"] or row["public_id"]})
         return data
+
+    def assignable_catalog(self,owner,shared=True):
+        hidden = {m.casefold() for m in self.database.catalog_hidden()}
+        return [m for m in self.catalog_for_owner(owner,shared) if m["id"].casefold() not in hidden]
 
     def visible_to_key(self, request, user):
         service = getattr(self,"model_access",None)
@@ -329,12 +346,19 @@ class ModelRouter:
         if cached and cached[0] == key_id:
             return cached[1]
         access = service.access(key_id)
+        if access.get("include_global") and access["models"] is not None:
+            shared=service.global_rows()
+            published=({m["id"].casefold() for m in self.assignable_catalog(int(user["id"]),True) if m.get("global_model")}
+                       if shared else set())
+            access["models"]=sorted(published.union(access["models"]))
         request.state.tank_model_access = (key_id,access)
         return access
 
     def require_model(self, request, user, model_id):
-        selection = self.visible_to_key(request,user)["models"]
-        if selection is not None and str(model_id or "").casefold() not in selection:
+        access = self.visible_to_key(request,user)
+        selection = access["models"]
+        if selection is not None and (str(model_id or "").casefold() not in selection or
+                str(model_id or "").casefold() in {m.casefold() for m in self.database.catalog_hidden()}):
             request.state.tank_auth_failure = "model_not_allowed"
             raise HTTPException(403,{"error":{"message":"This API key cannot call the requested model.","type":"permission_error","code":"model_not_allowed"}})
 
@@ -342,9 +366,10 @@ class ModelRouter:
         user = self.authenticate(request)
         access = self.visible_to_key(request,user)
         selection = access["models"]
-        hidden = self.database.catalog_hidden()
-        return {"object":"list","data":[item for item in self.catalog_for_owner(int(user["id"]),access["include_global"])
-                if item["id"] not in hidden and (selection is None or item["id"].casefold() in selection)]}
+        if selection==[]:
+            return {"object":"list","data":[]}
+        return {"object":"list","data":[item for item in self.assignable_catalog(int(user["id"]),access["include_global"])
+                if selection is None or item["id"].casefold() in selection]}
 
     def resolve(self, request: Request, model_id: str, capability: str) -> RouterContext:
         user = self.authenticate(request)
@@ -358,6 +383,14 @@ class ModelRouter:
                 profile = self.database.resolve_model_profile(int(user["id"]), model_id, alternate)
                 if profile:
                     break
+        from text_routes import for_requested_api
+        profile = for_requested_api(profile,capability)
+        if profile and (profile.get("query_controls") or {}).get("router_component"):
+            raise ValueError("Use the public combined model name to call this route.")
+        if not profile and capability == "decisions":
+            from local_decisions import MODEL_ID, ROUTE_ID
+            if model_id == MODEL_ID:
+                profile = self._resolve_route_candidate(user["id"], ROUTE_ID)
         if not profile and capability in {"audio.speech","audio.transcribe"} and getattr(self,"local_audio",None):
             aliases={"audio.speech":{"tts-1","tts-1-hd"},"audio.transcribe":{"whisper-1"}}
             if str(model_id or "") in aliases[capability]:
@@ -384,6 +417,11 @@ class ModelRouter:
         return self.models(request)
 
     def _resolve_route_candidate(self, user_id: int, candidate_id: Any) -> Optional[Dict[str, Any]]:
+        from local_decisions import MODEL_ID, ROUTE_ID
+        if candidate_id == ROUTE_ID:
+            return {"id":ROUTE_ID, "provider_slug":"local-decisions", "provider_model":MODEL_ID,
+                    "public_id":MODEL_ID, "local_route_kind":"decisions", "capability":"decisions",
+                    "provider_secret":"", "driver":"rules", "query_controls":{}, "provider_params":{}}
         value = str(candidate_id)
         if not value.startswith("local:"):
             try:
@@ -427,8 +465,12 @@ class ModelRouter:
         capability: str,
         prompt_text: str = "",
         has_vision: bool = False,
+        image_source=None,
+        auto_edit: bool = True,
     ) -> RouterContext:
         user = self.authenticate(request)
+        shortcut=getattr(request.state,"tank_shortcut",None)
+        if shortcut:model_id=shortcut[0]
         self.require_model(request,user,model_id)
         owner_id = int(user["id"])
         tree = self.database.model_router(owner_id,str(model_id or ""))
@@ -446,10 +488,38 @@ class ModelRouter:
                     tree = self.database.model_router(owner_id,shared["public_id"])
                     if not tree or tree["id"] != shared["router_id"]:
                         raise KeyError("Shared router model is unavailable.")
+        if shortcut and (not tree or tree["id"]!=shortcut[1]):
+            raise HTTPException(403,"This key cannot use the linked model.")
+        original_capability = capability
+        bindings = (tree or {}).get("bindings") or {}
+        policy = (tree or {}).get("policy") or {}
+        attachment_route = policy.get("image_attachment_route","inherit")
+        if capability == "images.generate" and image_source is not None:
+            source_present = image_source()
+            if not source_present:
+                for profile_id in bindings.get("images.edit", []):
+                    saved = self._resolve_route_candidate(owner_id,profile_id)
+                    image_key = (saved or {}).get("image_key")
+                    if image_key and image_source(image_key):
+                        request.state.tank_source_image_key = image_key
+                        source_present = True
+                        break
+            if attachment_route == "require_image" and not source_present:
+                from image_repair import ImagePreflightError
+                raise ImagePreflightError("source_image_required",
+                    "This Tank model requires a source image. Attach an image file or send an image URL in the request.")
+            switch = attachment_route in ("edit","require_image") or (attachment_route == "inherit" and auto_edit)
+            if source_present and switch:
+                if tree and not bindings.get("images.edit"):
+                    from image_repair import ImagePreflightError
+                    raise ImagePreflightError("image_edit_route_required",
+                        "Tank received a source image. Select an Image editing endpoint for this combined model in Models.")
+                capability = "images.edit"
+            request.state.tank_image_effective_capability = capability
+            request.state.tank_image_attachment_route = attachment_route
         if not tree:
             return self.resolve(request, model_id, capability)
 
-        bindings = tree.get("bindings") or {}
         selected_capability = "vision" if has_vision and "vision" in bindings else capability
         candidates_ids = bindings.get(selected_capability)
         if not candidates_ids and capability in {"chat", "responses", "completions"}:
@@ -468,13 +538,30 @@ class ModelRouter:
         ]
         if not candidates:
             raise ValueError(f"Router model '{model_id}' has no active saved routes for '{selected_capability}'.")
+        from routing_rules import input_candidates
+        candidates=await input_candidates(request,selected_capability,candidates,policy)
         chosen = candidates[0]
         decision = "first_saved_route"
-        if tree.get("ai_routing_enabled") and len(candidates) > 1:
+        from routing_rules import match_rule
+        rule_index, rule = match_rule(policy,selected_capability,prompt_text,[row["id"] for row in candidates])
+        if rule:
+            chosen = next(row for row in candidates if str(row["id"])==rule["profile_id"])
+            decision = "routing_rule"
+            request.state.tank_routing_instruction = rule["instruction"]
+        elif tree.get("ai_routing_enabled") and len(candidates) > 1:
             chosen = await self._choose_router_candidate(
                 tree, selected_capability, candidates, prompt_text
             )
             decision = "internal_llm" if chosen is not candidates[0] else "internal_llm_or_fallback"
+        if selected_capability in {"images.generate","images.edit"}:
+            controls = {key:policy[key] for key in ("image_output_profile","technical_repair","repair_prompt_rewrite")
+                        if policy.get(key)}
+            candidates = [{**item,"_router_tree":True,
+                          "query_controls":{**(item.get("query_controls") or {}),**controls}} for item in candidates]
+            chosen = next(item for item in candidates if item["id"]==chosen["id"])
+            request.state.tank_image_route_candidates = [item for item in candidates if item["id"]!=chosen["id"]]
+        from text_routes import for_requested_api
+        chosen = for_requested_api(chosen,capability)
         chosen["_router_tree"] = True
         chosen["imb_enabled"] = bool(chosen.get("imb_enabled",1)) and bool(tree.get("imb_enabled",1))
         request.state.tank_rate_limits = [
@@ -485,9 +572,12 @@ class ModelRouter:
         request.state.tank_model_route = {
             "router_model": str(model_id),
             "capability": selected_capability,
+            "requested_capability": original_capability,
+            "attachment_policy": attachment_route if original_capability.startswith("images.") else None,
             "profile_id": str(chosen["id"]),
             "candidate_count": len(candidates),
             "decision": decision,
+            "rule_index": rule_index,
         }
         return RouterContext(user=user, profile=chosen, database=self.database)
 
@@ -682,9 +772,10 @@ def _image_source(item: Any) -> tuple:
 
 
 def _public_image_url(request: Request, relative_url: str) -> str:
+    if urlsplit(relative_url).scheme in {"https","http"}:
+        return relative_url
     try:
         import image as image_app
-        from mount_path import public_mount
         base = image_app.public_base_url_from_headers(headers=request.headers, request=request)
         return base.rstrip("/") + "/" + relative_url.lstrip("/") if base else relative_url
     except Exception:
@@ -721,8 +812,9 @@ async def _download_provider_image(url: str, timeout_seconds: float = 90) -> tup
 
 
 async def _normalize_profile_image_response(request: Request, context: RouterContext,
-                                            response: httpx.Response, policy: Dict[str, Any], output_exif=None) -> Optional[Dict[str, Any]]:
-    if (policy["provider_passthrough"] and not output_exif) or response.status_code >= 400:
+                                            response: httpx.Response, policy: Dict[str, Any], output_exif=None,
+                                            output_profile=None, output_size=(0,0)) -> Optional[Dict[str, Any]]:
+    if (policy["provider_passthrough"] and not (output_exif or output_profile)) or response.status_code >= 400:
         return None
     content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
     if content_type.startswith("image/"):
@@ -757,6 +849,13 @@ async def _normalize_profile_image_response(request: Request, context: RouterCon
             except Exception as exc:
                 request.state.tank_request_trace["image_delivery_warning"] = str(exc)
         proxy_url = source_url
+        if raw and output_profile:
+            try:
+                from image_output_profiles import process_image
+                raw, processing = await asyncio.to_thread(process_image,raw,output_size,output_profile)
+                request.state.tank_request_trace.setdefault("output_processing",[]).append(processing)
+            except (OSError,ValueError,TypeError) as exc:
+                request.state.tank_request_trace["output_processing_warning"] = type(exc).__name__
         exif_fields = []
         if raw and output_exif and image_app.MLIMG_METADATA_ENABLED:
             try:
@@ -938,8 +1037,6 @@ def _body_proxy_mode(payload: Any) -> str:
     return str(value or "").strip().lower()
 
 
-_TEXT_CACHE: Dict[str, tuple] = {}
-_TEXT_CACHE_LOCK = threading.RLock()
 _TEXT_CAPABILITIES = {"chat", "responses", "completions"}
 
 
@@ -1218,35 +1315,11 @@ def _text_cache_identity(context: RouterContext, payload: Any, requested_stream:
     if temperature != 0:
         return "", 0
     identity = json.dumps({"user": context.user.get("id"), "profile": context.profile.get("id"),
-                           "provider": context.provider, "provider_model": context.provider_model,
-                           "payload": payload}, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+                           "provider":context.provider,"provider_model":context.provider_model,
+                           "base_url":context.profile.get("base_url"),"endpoint":context.profile.get("endpoint_path"),
+                           "settings":context.query_controls,"payload":payload}, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
     return __import__("hashlib").sha256(identity.encode("utf-8")).hexdigest(), ttl
 
-
-def _cached_text_response(key: str) -> Optional[tuple]:
-    if not key:
-        return None
-    now = time.monotonic()
-    with _TEXT_CACHE_LOCK:
-        entry = _TEXT_CACHE.get(key)
-        if not entry:
-            return None
-        if entry[0] <= now:
-            _TEXT_CACHE.pop(key, None)
-            return None
-        return entry[1], entry[2]
-
-
-def _store_text_response(key: str, ttl: int, body: bytes, media_type: str) -> None:
-    if not key or not body or len(body) > 2 * 1024 * 1024:
-        return
-    now = time.monotonic()
-    with _TEXT_CACHE_LOCK:
-        for stale in [name for name, value in _TEXT_CACHE.items() if value[0] <= now]:
-            _TEXT_CACHE.pop(stale, None)
-        while len(_TEXT_CACHE) >= 128:
-            _TEXT_CACHE.pop(next(iter(_TEXT_CACHE)))
-        _TEXT_CACHE[key] = (now + ttl, body, media_type)
 
 
 def _value_for_form(value: Any) -> str:
@@ -1281,7 +1354,7 @@ def _request_provider_params(request: Request, context: RouterContext) -> Dict[s
 
 IMAGE_INPUT_KEYS = (
     "images", "image", "input_image", "image_input", "image[]", "image_url",
-    "input_image_url", "file", "file[]", "files", "input",
+    "input_image_url", "file", "file[]", "files", "input","images[]","files[]","image_urls","input_images","source_image","reference_images","init_image",
 )
 
 
@@ -1293,13 +1366,28 @@ def _rewrite_json_image_field(payload: Dict[str, Any], provider_image_key: str) 
     """Map the OpenAI image field to the provider profile's saved field name."""
     if not provider_image_key:
         return
-    if provider_image_key not in payload:
-        for source_key in IMAGE_INPUT_KEYS:
-            if source_key in payload:
-                payload[provider_image_key] = payload[source_key]
-                if source_key != provider_image_key:
-                    payload.pop(source_key, None)
-                break
+    from image_repair import image_values
+    for source_key in (provider_image_key,*IMAGE_INPUT_KEYS):
+        if source_key not in payload:
+            continue
+        value = payload[source_key]
+        values = list(image_values(value))
+        if values:
+            payload[provider_image_key] = values if isinstance(value,list) or len(values)>1 or provider_image_key in ("images","input_images","image_urls","reference_images") else values[0]
+            if source_key != provider_image_key:
+                payload.pop(source_key,None)
+            break
+
+
+def _form_mapping(pairs):
+    """HTTPX requires a mapping for async forms. Preserve repeated fields."""
+    data={}
+    for k,v in pairs:
+        if k in data:
+            if not isinstance(data[k],list):data[k]=[data[k]]
+            data[k].append(v)
+        else:data[k]=v
+    return data
 
 
 async def _multipart_payload(
@@ -1315,7 +1403,9 @@ async def _multipart_payload(
     for key, value in form.multi_items():
         output_key = provider_image_key if provider_image_key and key in IMAGE_INPUT_KEYS else key
         if isinstance(value, UploadFile):
+            await value.seek(0)
             content = await value.read()
+            await value.seek(0)
             files.append(
                 (output_key, (value.filename or "upload.bin", content, value.content_type or "application/octet-stream"))
             )
@@ -1490,7 +1580,7 @@ async def forward_profile_request(
             fixed_params,
             provider_image_key,
         )
-        request_kwargs["data"] = data
+        request_kwargs["data"] = _form_mapping(data)
         request_kwargs["files"] = files
         file_summaries = [{"field": key, "filename": item[0], "content_type": item[2], "bytes": len(item[1])}
                           for key, item in files]
@@ -1504,7 +1594,7 @@ async def forward_profile_request(
                 data.append((output_key, str(value)))
         data.append(("model", context.provider_model))
         data.extend((str(key), _value_for_form(value)) for key, value in fixed_params.items() if key not in ("model", "modelId"))
-        request_kwargs["data"] = data
+        request_kwargs["data"] = _form_mapping(data)
     elif "application/json" in content_type or not content_type:
         prepared_payload = getattr(request.state, "tank_prepared_payload", None)
         if prepared_payload is not None:
@@ -1522,6 +1612,17 @@ async def forward_profile_request(
             output_exif.update(exif_options(payload.pop("output_exif",None)))
             if context.query_controls.get("disable_output_exif"):
                 output_exif.clear()
+        route_instruction = getattr(request.state,"tank_routing_instruction","")
+        if route_instruction:
+            if capability == "chat" and isinstance(payload.get("messages"),list):
+                payload["messages"] = [{"role":"system","content":route_instruction},*payload["messages"]]
+            elif capability == "responses":
+                payload["instructions"] = route_instruction + "\n" + str(payload.get("instructions") or "")
+            elif capability in {"completions","images.generate","images.edit"} and isinstance(payload.get("prompt"),str):
+                payload["prompt"] = route_instruction + "\n\n" + payload["prompt"]
+        if capability in ("images.edit","images.generate") or (capability=="direct" and endpoint.rstrip("/").endswith(("/images/edits","/images/generations"))):
+            from image_repair import unwrap_sources
+            unwrap_sources(payload)
         body_mode = _body_proxy_mode(payload)
         if body_mode:
             settings = _proxy_settings(context, request, body_mode)
@@ -1591,16 +1692,11 @@ async def forward_profile_request(
             key: value for key, value in image_policy.items() if key != "provider_passthrough"
         }
     original_stream = bool(client_requested_stream) if isinstance(request_kwargs.get("json"), dict) else False
-    # A translated text request is fetched once, then wrapped for streaming clients if requested.
-    if text_translation and isinstance(request_kwargs.get("json"), dict):
-        try:
-            incoming_payload = await request.json()
-            original_stream = bool(incoming_payload.get("stream")) if isinstance(incoming_payload, dict) else False
-        except Exception:
-            original_stream = False
     cache_payload = request_kwargs.get("json")
     cache_key, cache_ttl = _text_cache_identity(context, cache_payload, original_stream) if capability in _TEXT_CAPABILITIES else ("", 0)
-    cached = _cached_text_response(cache_key)
+    import anyio
+    response_cache = getattr(context.database,"response_cache",None)
+    cached = await anyio.to_thread.run_sync(response_cache.get,cache_key) if response_cache and cache_key else None
     if cached:
         cached_body, cached_type = cached
         try:
@@ -1738,8 +1834,8 @@ async def forward_profile_request(
             }
             logging.getLogger("tank.control-plane").warning("Response AI interception failed open: %s", type(exc).__name__)
     response_headers = _response_headers(response)
-    if cache_key and cache_ttl and response.status_code < 400 and media_type == "application/json":
-        _store_text_response(cache_key, cache_ttl, response.content, media_type)
+    if response_cache and cache_key and cache_ttl and response.status_code < 400 and media_type == "application/json":
+        await anyio.to_thread.run_sync(response_cache.put,cache_key,cache_ttl,response.content,media_type)
         response_headers["X-Tank-Cache"] = "MISS"
     if media_type.startswith("video/") or media_type == "application/octet-stream":
         media_kind = "video" if media_type.startswith("video/") else "file"
@@ -1765,9 +1861,10 @@ async def forward_profile_request(
             },
             headers=response_headers,
         )
-    if text_translation and media_type == "application/json":
+    if capability in _TEXT_CAPABILITIES and media_type == "application/json" and response.status_code < 400:
         try:
-            translated = _text_response_for_api(response.json(), provider_capability, capability)
+            body = response.json()
+            translated = _text_response_for_api(body, provider_capability, capability) if text_translation else body
             translated["model"] = str(getattr(request.state, "tank_public_model", "") or translated.get("model") or "")
             if original_stream:
                 body = _stream_text_response(translated, capability)
@@ -1777,8 +1874,16 @@ async def forward_profile_request(
         except Exception as exc:
             request.state.tank_request_trace["format_translation_warning"] = str(exc)
     if image_policy:
+        from image_output_profiles import profile_exif, select_profile, target_size
+        from dashboard import operational_settings
+        settings = (await asyncio.to_thread(operational_settings))["values"]
+        output_profile = select_profile(settings,context.query_controls.get("image_output_profile"))
+        if not context.query_controls.get("disable_output_exif"):
+            output_exif = {**profile_exif(output_profile),**output_exif}
+        else:
+            output_exif = {}
         normalized_image_result = await _normalize_profile_image_response(
-            request, context, response, image_policy, output_exif
+            request, context, response, image_policy, output_exif, output_profile, target_size(client_payload)
         )
         if normalized_image_result is not None:
             return JSONResponse(

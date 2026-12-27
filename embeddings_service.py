@@ -29,11 +29,11 @@ class LocalEmbeddingService:
     CONTRACT = "4my-fastembed-minilm-l6-v2-384-cosine-v1"
     _ALIASES = {MODEL_ID.lower(), "local:minilm", "minilm", "all-minilm-l6-v2"}
 
-    def __init__(self, base_dir: Path, logger: logging.Logger):
+    def __init__(self, base_dir: Path, logger: logging.Logger, state_dir: Path = None):
         self.base_dir = Path(base_dir)
         self.logger = logger
         configured = os.environ.get("TANK_EMBEDDINGS_CACHE_DIR", "").strip()
-        self.cache_dir = Path(configured).expanduser() if configured else self.base_dir / "data" / "embeddings"
+        self.cache_dir = Path(configured).expanduser() if configured else (Path(state_dir) if state_dir else self.base_dir / "data") / "embeddings"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._model = None
@@ -53,6 +53,7 @@ class LocalEmbeddingService:
             "embedding_contract": self.CONTRACT,
             "runtime": "fastembed-onnx-cpu",
             "ready": bool(self._model),
+            "installed":bool(self._model is not None or self._install_marker.exists()),
         }]
 
 
